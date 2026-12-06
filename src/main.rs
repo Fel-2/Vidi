@@ -105,8 +105,18 @@ async fn main() -> Result<()> {
     }
 
     {
-        let dir = config::youtube_preview_cache_dir();
-        tokio::task::spawn_blocking(move || preview::prune_thumbnail_cache(&dir));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
+            loop {
+                let dir = config::youtube_preview_cache_dir();
+                let _ = tokio::task::spawn_blocking(move || {
+                    preview::prune_thumbnail_cache(&dir);
+                    player::prune_stale_mpv_files(&dir);
+                })
+                .await;
+                ticker.tick().await;
+            }
+        });
     }
 
     if app.config.youtube.check_updates {

@@ -243,6 +243,39 @@ pub fn log_path() -> std::path::PathBuf {
     crate::config::youtube_cache_dir().join(format!("mpv-{}-{}.log", std::process::id(), nanos))
 }
 
+pub fn prune_stale_mpv_files(dir: &std::path::Path) -> usize {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let path = e.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_mpv = name.starts_with("mpv-") && (name.ends_with(".log") || name.ends_with(".sock"));
+        if !is_mpv {
+            continue;
+        }
+        let Ok(md) = e.metadata() else {
+            continue;
+        };
+        let age = now
+            .duration_since(md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap_or_default();
+        if age < MAX_AGE {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Refusals that will not go away by trying again. Per the README: do not
 /// hammer a bot check, and do not retry permanent refusals.
 const PERMANENT_FAILURES: &[&str] = &[
@@ -615,5 +648,37 @@ mod tests {
             .find(|a| a.contains("audio/individual"))
             .expect("output template");
         assert!(output_arg.contains("%(title)s"));
+    }
+
+    #[test]
+    fn prune_stale_mpv_files_keeps_fresh_and_foreign_files() {
+        let dir = std::env::temp_dir().join("vidi-mpv-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stale_log = dir.join("mpv-1-1.log");
+        let stale_sock = dir.join("mpv-1-1.sock");
+        let fresh_log = dir.join("mpv-2-2.log");
+        let other = dir.join("feed_cache.json");
+        for p in [&stale_log, &stale_sock, &fresh_log, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        for p in [&stale_log, &stale_sock, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        assert_eq!(prune_stale_mpv_files(&dir), 2);
+        assert!(!stale_log.exists() && !stale_sock.exists());
+        assert!(fresh_log.exists(), "a live session's log must survive");
+        assert!(other.exists(), "non-mpv cache files are not ours");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

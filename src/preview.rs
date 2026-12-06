@@ -203,9 +203,9 @@ const PLACEHOLDER_DIMS: (u32, u32) = (120, 90);
 
 pub const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 
-const CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
-const CACHE_MAX_FILES: usize = 4000;
-const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(90 * 86400);
+const CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const CACHE_MAX_FILES: usize = 500;
+const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86400);
 
 const CACHE_EXT: &str = "png";
 
@@ -503,6 +503,7 @@ pub fn kitty_update_display(app: &mut App) {
 
     let img_path = cache_path(&config::youtube_preview_cache_dir(), video_id);
     if !img_path.exists() {
+        app.preview_cache.remove(video_id);
         return;
     }
 
