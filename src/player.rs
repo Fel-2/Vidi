@@ -256,7 +256,8 @@ pub fn prune_stale_mpv_files(dir: &std::path::Path) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let is_mpv = name.starts_with("mpv-") && (name.ends_with(".log") || name.ends_with(".sock"));
+        let is_mpv =
+            name.starts_with("mpv-") && (name.ends_with(".log") || name.ends_with(".sock"));
         if !is_mpv {
             continue;
         }
