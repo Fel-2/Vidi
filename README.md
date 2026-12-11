@@ -11,6 +11,10 @@ A terminal UI for YouTube, Twitch, Kick and PeerTube, written in Rust.
 ░░╚═╝░░░╚═╝╚═════╝░╚═╝
 ```
 
+![vidi demo](demo.gif)
+
+*Full demo (all platforms, 74s, 720p): [demo.mp4](demo.mp4)*
+
 ## Features
 
 **YouTube**
