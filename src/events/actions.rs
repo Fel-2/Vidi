@@ -46,8 +46,8 @@ async fn attempt_watch(
         args.extend(crate::progress::mpv_ipc_args(&socket));
         tokio::spawn(crate::progress::track(socket, video.id.clone()));
     }
-    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let status = player::launch_external_status(&args_str).await;
+    let animated = app.config.youtube.playback_animation;
+    let status = player::launch_player_status(args, &video.title, animated).await;
     let log_text = tokio::fs::read_to_string(&log).await.unwrap_or_default();
     let _ = tokio::fs::remove_file(&log).await;
     Ok((status?, log_text))
@@ -76,13 +76,25 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
     if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
         attempts.push(player::YTDLP_CLIENTS_FALLBACK.to_string());
     }
+    let mut last_failure: Option<(bool, String)> = None;
     for (index, clients) in attempts.iter().enumerate() {
         let Ok((status, log)) = attempt_watch(app, video, quality, clients, resume).await else {
             break;
         };
+        let success = status.success();
+        last_failure = Some((success, log.clone()));
         let last_attempt = index + 1 == attempts.len();
-        if status.success() || last_attempt || !player::should_retry_playback(&log) {
+        if success || last_attempt || !player::should_retry_playback(&log) {
             break;
+        }
+    }
+
+    // With the animation hiding mpv's terminal log, a launch that dies
+    // immediately would otherwise fail in silence. Surface the log's own
+    // error line (a clean quit has none, so this stays quiet).
+    if let Some((false, log)) = &last_failure {
+        if let Some(summary) = player::playback_error_summary(log) {
+            app.set_error(format!("Playback failed: {summary}"));
         }
     }
 
@@ -93,8 +105,8 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
 }
 
 /// Watch a live Twitch stream through its ongoing-broadcast archive URL so
-/// mpv keeps the terminal (keyboard control) and gets the full DVR playlist
-/// (rewinding). Falls back to streamlink when no archive exists.
+/// mpv gets the full DVR playlist (rewinding). Falls back to streamlink
+/// when no archive exists.
 pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, detached: bool) {
     let client_id = app.config.twitch.client_id.clone();
     let archive = twitch::fetch_current_vod(&client_id, &stream.login)
@@ -124,11 +136,17 @@ pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, deta
         }
     };
 
-    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     if detached {
+        let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         player::spawn_detached(&args_str).ok();
     } else {
-        let _ = player::launch_external(&args_str).await;
+        let animated = app.config.youtube.playback_animation;
+        let title = if stream.title.is_empty() {
+            stream.login.clone()
+        } else {
+            stream.title.clone()
+        };
+        let _ = player::launch_player(args, &title, animated).await;
     }
 }
 
@@ -141,11 +159,17 @@ pub(super) async fn watch_kick_stream(app: &mut App, stream: &KickStream, detach
     let url = kick::kick_stream_url(&stream.slug);
     let quality = player::live_quality(&app.config.kick.quality);
     let args = player::streamlink_args(&url, &quality, &app.config.kick.player);
-    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     if detached {
+        let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         player::spawn_detached(&args_str).ok();
     } else {
-        let _ = player::launch_external(&args_str).await;
+        let animated = app.config.youtube.playback_animation;
+        let title = if stream.title.is_empty() {
+            stream.slug.clone()
+        } else {
+            stream.title.clone()
+        };
+        let _ = player::launch_player(args, &title, animated).await;
     }
 }
 
@@ -164,8 +188,8 @@ pub(super) async fn watch_kick_vod(app: &mut App, vod: &KickVod) {
     };
 
     let args = player::mpv_watch_args(&playback_url, &vod.title, &quality, "");
-    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let _ = player::launch_external(&args_str).await;
+    let animated = app.config.youtube.playback_animation;
+    let _ = player::launch_player(args, &vod.title.clone(), animated).await;
 }
 
 pub(super) async fn handle_video_actions(
@@ -251,8 +275,8 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
             let playlist_url = video.playlist_url.as_deref().unwrap_or(&video.url);
             let mut args = player::mpv_watch_args(playlist_url, &video.title, quality, &clients);
             args.extend(player::mpv_sponsorblock_args(&sponsorblock, playlist_url));
-            let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let _ = player::launch_external(&args_str).await;
+            let animated = app.config.youtube.playback_animation;
+            let _ = player::launch_player(args, &video.title.clone(), animated).await;
         }
         "Download" => {
             let url = video.url.clone();
@@ -673,8 +697,8 @@ pub(super) async fn handle_twitch_vod_actions(
                         args.extend(crate::progress::mpv_ipc_args(&socket));
                         tokio::spawn(crate::progress::track(socket, key));
                     }
-                    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                    let _ = player::launch_external(&args_str).await;
+                    let animated = app.config.youtube.playback_animation;
+                    let _ = player::launch_player(args, &va.vod.title.clone(), animated).await;
                 }
                 "Download" => {
                     let url = va.vod.url.clone();

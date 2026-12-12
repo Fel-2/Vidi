@@ -109,77 +109,191 @@ pub fn mpv_ipc_args(socket: &std::path::Path) -> Vec<String> {
     vec![format!("--input-ipc-server={}", socket.display())]
 }
 
-/// Poll the mpv IPC socket until mpv exits, persisting progress as we go.
-/// Spawn with `tokio::spawn`; the task ends by itself when the socket closes.
+/// Live playback state polled from mpv over IPC, shared with whoever is
+/// drawing the now-playing animation.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackState {
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub paused: bool,
+    pub volume: Option<f64>,
+    /// The IPC socket connected at least once.
+    pub connected: bool,
+    /// The polling task has ended (mpv gone, or never appeared).
+    pub finished: bool,
+}
+
+const REQ_TIME_POS: i64 = 201;
+const REQ_DURATION: i64 = 202;
+const REQ_PAUSE: i64 = 203;
+const REQ_VOLUME: i64 = 204;
+
+/// Fold one IPC reply line into `state`. Unrelated lines (events, replies
+/// to commands sent by the caller) are ignored.
+pub fn apply_ipc_reply(state: &mut PlaybackState, json: &serde_json::Value) {
+    let Some(data) = json.get("data") else { return };
+    match json.get("request_id").and_then(|i| i.as_i64()) {
+        Some(REQ_TIME_POS) => state.position = data.as_f64(),
+        Some(REQ_DURATION) => state.duration = data.as_f64(),
+        Some(REQ_PAUSE) => {
+            if let Some(paused) = data.as_bool() {
+                state.paused = paused;
+            }
+        }
+        Some(REQ_VOLUME) => state.volume = data.as_f64(),
+        _ => {}
+    }
+}
+
+fn poll_request() -> String {
+    format!(
+        "{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{REQ_TIME_POS}}}\n\
+         {{\"command\":[\"get_property\",\"duration\"],\"request_id\":{REQ_DURATION}}}\n\
+         {{\"command\":[\"get_property\",\"pause\"],\"request_id\":{REQ_PAUSE}}}\n\
+         {{\"command\":[\"get_property\",\"volume\"],\"request_id\":{REQ_VOLUME}}}\n"
+    )
+}
+
+/// Spawn a background mpv IPC session on `socket`: polls position/duration/
+/// pause/volume into a shared [`PlaybackState`] and writes any command lines
+/// sent on the returned channel (one JSON object per line, newline added
+/// here). The task ends by itself when mpv exits or never appears.
 #[cfg(unix)]
-pub async fn track(socket: PathBuf, video_id: String) {
+pub fn spawn_ipc_session(
+    socket: PathBuf,
+) -> (
+    std::sync::Arc<std::sync::Mutex<PlaybackState>>,
+    tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    use std::collections::VecDeque;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
-    // mpv creates the socket shortly after startup; retry for a while.
-    let stream = {
-        let mut attempt = 0;
-        loop {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(PlaybackState::default()));
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        // mpv creates the socket shortly after startup. Commands sent
+        // before the connection lands buffer in the channel meanwhile.
+        let mut stream = None;
+        for _ in 0..30 {
             match UnixStream::connect(&socket).await {
-                Ok(s) => break Some(s),
-                Err(_) if attempt < 30 => {
-                    attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
                 }
-                Err(_) => break None,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
             }
         }
-    };
-    let Some(stream) = stream else {
-        let _ = std::fs::remove_file(&socket);
-        return;
-    };
+        let Some(stream) = stream else {
+            task_state.lock().unwrap().finished = true;
+            let _ = std::fs::remove_file(&socket);
+            return;
+        };
+        task_state.lock().unwrap().connected = true;
 
-    let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        let mut pending: VecDeque<String> = VecDeque::new();
 
-    let mut position: Option<f64> = None;
-    let mut duration: Option<f64> = None;
+        'outer: loop {
+            let mut request = String::new();
+            while let Some(cmd) = pending.pop_front() {
+                request.push_str(&cmd);
+                request.push('\n');
+            }
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                request.push_str(&cmd);
+                request.push('\n');
+            }
+            request.push_str(&poll_request());
+            if write_half.write_all(request.as_bytes()).await.is_err() {
+                break;
+            }
 
-    'outer: loop {
-        let request = "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":101}\n\
-                       {\"command\":[\"get_property\",\"duration\"],\"request_id\":102}\n";
-        if write_half.write_all(request.as_bytes()).await.is_err() {
-            break;
-        }
-
-        // Read replies (interleaved with events) for up to a second.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            let line = tokio::time::timeout_at(deadline, lines.next_line()).await;
-            match line {
-                Ok(Ok(Some(line))) => {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                        let id = json.get("request_id").and_then(|i| i.as_i64());
-                        let data = json.get("data").and_then(|d| d.as_f64());
-                        match (id, data) {
-                            (Some(101), Some(p)) => position = Some(p),
-                            (Some(102), Some(d)) => duration = Some(d),
-                            _ => {}
+            // Read replies (interleaved with events) for a short window.
+            // A command arriving mid-window is written straight away, so
+            // `q` in the animation does not wait for the next poll.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+            loop {
+                tokio::select! {
+                    line = tokio::time::timeout_at(deadline, lines.next_line()) => {
+                        match line {
+                            Ok(Ok(Some(line))) => {
+                                if let Ok(json) =
+                                    serde_json::from_str::<serde_json::Value>(&line)
+                                {
+                                    let mut st = task_state.lock().unwrap();
+                                    apply_ipc_reply(&mut st, &json);
+                                }
+                            }
+                            Ok(Ok(None)) | Ok(Err(_)) => break 'outer, // socket closed
+                            Err(_) => break, // poll window over
+                        }
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(cmd) => {
+                                let line = format!("{cmd}\n");
+                                if write_half.write_all(line.as_bytes()).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
+                            None => {
+                                // Sender dropped; keep polling state.
+                                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                break;
+                            }
                         }
                     }
                 }
-                Ok(Ok(None)) | Ok(Err(_)) => break 'outer, // socket closed
-                Err(_) => break,                           // poll window over
             }
+
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
 
+        {
+            let mut st = task_state.lock().unwrap();
+            st.connected = false;
+            st.finished = true;
+        }
+        let _ = std::fs::remove_file(&socket);
+    });
+    (state, cmd_tx)
+}
+
+#[cfg(not(unix))]
+pub fn spawn_ipc_session(
+    _socket: PathBuf,
+) -> (
+    std::sync::Arc<std::sync::Mutex<PlaybackState>>,
+    tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(PlaybackState {
+        finished: true,
+        ..Default::default()
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    (state, tx)
+}
+
+/// Poll the mpv IPC socket until mpv exits, persisting progress as we go.
+#[cfg(unix)]
+pub async fn track(socket: PathBuf, video_id: String) {
+    let (state, _cmd_tx) = spawn_ipc_session(socket);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (position, duration, finished) = {
+            let st = state.lock().unwrap();
+            (st.position, st.duration, st.finished)
+        };
         if let Some(p) = position {
             update_entry(&video_id, p, duration.unwrap_or(0.0));
         }
-
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if finished {
+            break;
+        }
     }
-
-    if let Some(p) = position {
-        update_entry(&video_id, p, duration.unwrap_or(0.0));
-    }
-    let _ = std::fs::remove_file(&socket);
 }
 
 #[cfg(not(unix))]
@@ -209,5 +323,37 @@ mod tests {
     #[test]
     fn socket_paths_unique() {
         assert_ne!(socket_path(), socket_path());
+    }
+
+    #[test]
+    fn ipc_replies_update_playback_state() {
+        let mut st = PlaybackState::default();
+        let reply = |id: i64, data: serde_json::Value| serde_json::json!({"request_id": id, "data": data, "error": "success"});
+        apply_ipc_reply(&mut st, &reply(REQ_TIME_POS, serde_json::json!(42.5)));
+        apply_ipc_reply(&mut st, &reply(REQ_DURATION, serde_json::json!(600)));
+        apply_ipc_reply(&mut st, &reply(REQ_PAUSE, serde_json::json!(true)));
+        apply_ipc_reply(&mut st, &reply(REQ_VOLUME, serde_json::json!(80)));
+        assert_eq!(st.position, Some(42.5));
+        assert_eq!(st.duration, Some(600.0));
+        assert!(st.paused);
+        assert_eq!(st.volume, Some(80.0));
+
+        // Events and unknown request ids leave the state alone.
+        apply_ipc_reply(
+            &mut st,
+            &serde_json::json!({"event": "property-change", "data": 1}),
+        );
+        apply_ipc_reply(&mut st, &reply(999, serde_json::json!(0)));
+        assert_eq!(st.position, Some(42.5));
+        assert!(st.paused);
+    }
+
+    #[test]
+    fn poll_request_asks_for_all_properties() {
+        let req = poll_request();
+        for prop in ["time-pos", "duration", "pause", "volume"] {
+            assert!(req.contains(prop), "{prop} missing from {req}");
+        }
+        assert_eq!(req.lines().count(), 4);
     }
 }

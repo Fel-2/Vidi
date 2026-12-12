@@ -370,10 +370,38 @@ pub struct App {
     pub queue: Vec<crate::models::Video>,
     /// Rows visible in the list body, updated on every render.
     pub list_visible_rows: usize,
+    /// When the launch splash screen started, if it is enabled at all.
+    /// The splash dismisses itself after [`SPLASH_DURATION_MS`]; a keypress
+    /// dismisses it sooner.
+    pub splash_started: Option<std::time::Instant>,
 }
 
+/// How long the animated splash screen stays up before giving way to the menu.
+pub const SPLASH_DURATION_MS: u64 = 1500;
+
 impl App {
+    pub fn splash_active(&self) -> bool {
+        self.splash_started
+            .map(|t| t.elapsed().as_millis() < SPLASH_DURATION_MS as u128)
+            .unwrap_or(false)
+    }
+
+    pub fn splash_elapsed_ms(&self) -> u64 {
+        self.splash_started
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn dismiss_splash(&mut self) {
+        self.splash_started = None;
+    }
+
     pub fn new(config: Config) -> Self {
+        let splash_started = if config.youtube.splash_screen {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             screen_stack: vec![Screen::ModeSelect { selected: 0 }],
@@ -392,6 +420,7 @@ impl App {
             show_help: false,
             queue: Vec::new(),
             list_visible_rows: 20,
+            splash_started,
         }
     }
 
@@ -773,5 +802,30 @@ mod tests {
             platform: Platform::Youtube,
         });
         assert_eq!(ls.total_rows(), 2);
+    }
+
+    #[test]
+    fn splash_is_active_on_launch_and_dismissable() {
+        let mut app = App::new(Config::default());
+        assert!(app.splash_active());
+        app.dismiss_splash();
+        assert!(!app.splash_active());
+    }
+
+    #[test]
+    fn splash_expires_after_its_duration() {
+        let mut app = App::new(Config::default());
+        app.splash_started = Some(
+            std::time::Instant::now() - std::time::Duration::from_millis(SPLASH_DURATION_MS + 1),
+        );
+        assert!(!app.splash_active());
+    }
+
+    #[test]
+    fn splash_can_be_disabled_in_config() {
+        let mut cfg = Config::default();
+        cfg.youtube.splash_screen = false;
+        let app = App::new(cfg);
+        assert!(!app.splash_active());
     }
 }

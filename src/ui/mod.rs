@@ -13,7 +13,8 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, MessageKind, Screen};
+use crate::anim;
+use crate::app::{App, MessageKind, Screen, SPLASH_DURATION_MS};
 use crate::models::ItemData;
 
 // ── Catppuccin Mocha palette ─────────────────────────────────────────────────
@@ -29,8 +30,6 @@ pub(crate) const TEXT: Color = Color::Rgb(205, 214, 244);
 pub(crate) const SUBTEXT: Color = Color::Rgb(147, 153, 178);
 pub(crate) const OVERLAY: Color = Color::Rgb(108, 112, 134);
 pub(crate) const SURFACE: Color = Color::Rgb(49, 50, 68);
-
-const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 // ── Public constants (values must not change) ─────────────────────────────────
 
@@ -186,6 +185,11 @@ pub fn kick_vod_action_items() -> Vec<String> {
 pub fn render(f: &mut Frame, app: &mut App) {
     let size = f.area();
 
+    if app.splash_active() {
+        render_splash(f, size, app.splash_elapsed_ms());
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -230,6 +234,10 @@ fn render_help(f: &mut Frame, area: Rect, keys: &crate::config::Keybindings) {
         ("y / s".to_string(), "copy URL / save toggle"),
         ("⇥".to_string(), "queue video (in Queue: remove)"),
         ("r".to_string(), "refresh subscription feed"),
+        (
+            "space / ←→ / ↑↓".to_string(),
+            "playback: pause · seek · volume",
+        ),
         ("?".to_string(), "this help"),
     ];
     let version = format!("vidi v{}", crate::update::current_version());
@@ -452,16 +460,90 @@ fn render_content(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+// ── Splash screen ─────────────────────────────────────────────────────────────
+
+#[allow(clippy::manual_is_multiple_of)] // `% 2` stays readable across toolchains
+fn render_splash(f: &mut Frame, area: Rect, elapsed_ms: u64) {
+    use ratatui::layout::Alignment;
+
+    f.render_widget(Clear, area);
+
+    let bars = ((area.width / 6) as usize).clamp(8, 40);
+    let eq_rows: usize = if area.height >= 14 { 4 } else { 2 };
+    let heights = anim::equalizer_heights(elapsed_ms, bars, eq_rows);
+
+    let mut lines: Vec<Line> = Vec::new();
+    // Logo, one gradient-swept span per glyph.
+    for (row, art_line) in anim::LOGO_ART.iter().enumerate() {
+        let spans: Vec<Span> = art_line
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let (r, g, b) = anim::gradient_color(elapsed_ms, row * 7 + i);
+                Span::styled(
+                    c.to_string(),
+                    Style::default()
+                        .fg(Color::Rgb(r, g, b))
+                        .add_modifier(Modifier::BOLD),
+                )
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("v{}", crate::update::current_version()),
+        Style::default().fg(SUBTEXT),
+    )));
+    lines.push(Line::from(""));
+    // Equalizer columns under the logo.
+    for row in (0..eq_rows).rev() {
+        let spans: Vec<Span> = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                if h > row {
+                    let (r, g, b) = anim::gradient_color(elapsed_ms, i * 2);
+                    Span::styled("█", Style::default().fg(Color::Rgb(r, g, b)))
+                } else {
+                    Span::styled("░", Style::default().fg(OVERLAY))
+                }
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+    let progress = elapsed_ms as f64 / SPLASH_DURATION_MS as f64;
+    let bar_width = (area.width as usize).saturating_sub(16).clamp(10, 40);
+    lines.push(Line::from(Span::styled(
+        anim::progress_bar(progress, bar_width),
+        Style::default().fg(TEAL),
+    )));
+    let hint = if (elapsed_ms / 600) % 2 == 0 {
+        "press any key to skip"
+    } else {
+        ""
+    };
+    lines.push(Line::from(Span::styled(
+        hint.to_string(),
+        Style::default().fg(OVERLAY),
+    )));
+
+    let total = lines.len() as u16;
+    let v_pad = area.height.saturating_sub(total) / 2;
+    let mut padded: Vec<Line> = (0..v_pad).map(|_| Line::from("")).collect();
+    padded.extend(lines);
+
+    let para = Paragraph::new(padded).alignment(Alignment::Center);
+    f.render_widget(para, area);
+}
+
 // ── Loading overlay ───────────────────────────────────────────────────────────
 
 fn render_loading(f: &mut Frame, area: Rect, msg: &str) {
-    let spinner_idx = (std::time::SystemTime::now()
+    let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .subsec_millis()
-        / 100) as usize
-        % SPINNER_FRAMES.len();
-    let spinner = SPINNER_FRAMES[spinner_idx];
+        .as_millis() as u64;
+    let spinner = anim::spinner_frame(now_ms);
 
     let popup_width = 50u16.min(area.width.saturating_sub(4));
     let popup_height = 5u16;
@@ -657,5 +739,42 @@ pub(crate) fn format_views(v: u64) -> String {
         format!("{:.1}K", v as f64 / 1_000.0)
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn splash_screen_replaces_menu_until_dismissed() {
+        let mut app = App::new(crate::config::Config::default());
+        assert!(app.splash_active(), "default config shows the splash");
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains('█'), "splash shows the logo/equalizer");
+        assert!(
+            text.contains(&format!("v{}", crate::update::current_version())),
+            "splash shows the version"
+        );
+        assert!(text.contains("press any key to skip") || app.splash_elapsed_ms() >= 600);
+
+        app.dismiss_splash();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("YouTube"), "menu returns after the splash");
     }
 }

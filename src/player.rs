@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    style::Print,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 static TUI_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
@@ -44,13 +51,489 @@ pub async fn launch_external(args: &[&str]) -> Result<()> {
     launch_external_status(args).await.map(|_| ())
 }
 
-/// Spawn an external process in the background (no TUI suspend).
+/// A keypress during animated playback: either an mpv IPC command to send,
+/// or a request to stop playback entirely.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaybackCommand {
+    Ipc(String),
+    Quit,
+}
+
+fn ipc_json(command: serde_json::Value) -> String {
+    serde_json::json!({ "command": command }).to_string()
+}
+
+/// Map a keypress in the now-playing screen to a playback command. This is
+/// the subset of mpv's own terminal bindings that matters at a glance;
+/// seeking further, chapters and so on still live in the player window.
+pub fn playback_command(key: &KeyEvent) -> Option<PlaybackCommand> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
+        return Some(PlaybackCommand::Quit);
+    }
+    let seek: i64 = if ctrl { 60 } else { 10 };
+    let cmd = |command: serde_json::Value| Some(PlaybackCommand::Ipc(ipc_json(command)));
+    match key.code {
+        KeyCode::Char('q') | KeyCode::Esc => Some(PlaybackCommand::Quit),
+        KeyCode::Char(' ') => cmd(serde_json::json!(["cycle", "pause"])),
+        KeyCode::Left => cmd(serde_json::json!(["seek", -seek, "relative"])),
+        KeyCode::Right => cmd(serde_json::json!(["seek", seek, "relative"])),
+        KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => {
+            cmd(serde_json::json!(["add", "volume", 5]))
+        }
+        KeyCode::Down | KeyCode::Char('-') => cmd(serde_json::json!(["add", "volume", -5])),
+        KeyCode::Char('m') => cmd(serde_json::json!(["cycle", "mute"])),
+        KeyCode::Char('f') => cmd(serde_json::json!(["cycle", "fullscreen"])),
+        KeyCode::Char('n') => cmd(serde_json::json!(["playlist-next"])),
+        KeyCode::Char('p') => cmd(serde_json::json!(["playlist-prev"])),
+        KeyCode::Char('[') => cmd(serde_json::json!(["add", "speed", -0.1])),
+        KeyCode::Char(']') => cmd(serde_json::json!(["add", "speed", 0.1])),
+        _ => None,
+    }
+}
+
+/// True when `cmd` is mpv itself (so an IPC socket can be attached), as
+/// opposed to streamlink or a custom player wrapping one.
+pub fn is_mpv_command(cmd: &str) -> bool {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    base.eq_ignore_ascii_case("mpv") || base.eq_ignore_ascii_case("mpv.exe")
+}
+
+/// Make sure a direct mpv invocation carries an IPC socket, reusing one the
+/// caller already added (watch-progress tracking) when present. Returns the
+/// socket to talk to, or `None` for non-mpv players.
+pub fn ensure_mpv_ipc_arg(args: &mut Vec<String>) -> Option<std::path::PathBuf> {
+    if args.is_empty() || !is_mpv_command(&args[0]) {
+        return None;
+    }
+    if let Some(existing) = args.iter().find_map(|a| {
+        a.strip_prefix("--input-ipc-server=")
+            .map(std::path::PathBuf::from)
+    }) {
+        return Some(existing);
+    }
+    let socket = crate::progress::socket_path();
+    args.push(format!("--input-ipc-server={}", socket.display()));
+    Some(socket)
+}
+
+fn color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none()
+}
+
+fn paint_styled(s: &str, rgb: (u8, u8, u8), enabled: bool, bold: bool) -> String {
+    if enabled {
+        let weight = if bold { "1;" } else { "" };
+        format!("\x1b[{weight}38;2;{};{};{}m{s}\x1b[0m", rgb.0, rgb.1, rgb.2)
+    } else {
+        s.to_string()
+    }
+}
+
+const TEXT_RGB: (u8, u8, u8) = (205, 214, 244);
+const SUBTEXT_RGB: (u8, u8, u8) = (147, 153, 178);
+const OVERLAY_RGB: (u8, u8, u8) = (108, 112, 134);
+const TEAL_RGB: (u8, u8, u8) = (148, 226, 213);
+const PEACH_RGB: (u8, u8, u8) = (250, 179, 135);
+const YELLOW_RGB: (u8, u8, u8) = (249, 226, 175);
+
+/// The now-playing animation as text lines for a `width`x`height` terminal:
+/// a centred player panel (status + volume, title, equalizer, times and
+/// progress) with the key hints underneath. `anim_ms` drives the equalizer
+/// (already frozen by the caller while paused); `wall_ms` drives the
+/// buffering spinner. Colours in the equalizer are a single static sweep
+/// across its width, so only the bar heights move between frames.
+pub fn now_playing_lines(
+    title: &str,
+    state: &crate::progress::PlaybackState,
+    has_ipc: bool,
+    anim_ms: u64,
+    wall_ms: u64,
+    width: u16,
+    height: u16,
+) -> Vec<String> {
+    let enabled = color_enabled();
+    let w = width as usize;
+    let h = height as usize;
+
+    let panel_w = if w == 0 {
+        0
+    } else {
+        w.saturating_sub(4).clamp(20, 76).min(w)
+    };
+    let pad = 2usize;
+    let content_w = panel_w.saturating_sub(2 + 2 * pad).max(1);
+    let left_pad = " ".repeat(w.saturating_sub(panel_w) / 2);
+
+    // One inner row, `content_w` visible cells wide: left segment, then a
+    // right-aligned segment (possibly empty).
+    let row = |left: String, left_rgb: (u8, u8, u8), bold: bool, right: &str| -> String {
+        let right_len = right.chars().count();
+        let gap = content_w
+            .saturating_sub(left.chars().count())
+            .saturating_sub(right_len);
+        format!(
+            "{}{}{}",
+            paint_styled(&left, left_rgb, enabled, bold),
+            " ".repeat(gap),
+            paint_styled(right, SUBTEXT_RGB, enabled, false)
+        )
+    };
+    let blank_row = || " ".repeat(content_w);
+
+    let mut inner: Vec<String> = Vec::new();
+
+    let (status, status_rgb) = if state.paused {
+        ("❚❚ PAUSED".to_string(), YELLOW_RGB)
+    } else if state.connected && state.position.is_none() {
+        (
+            format!("{} Buffering…", crate::anim::spinner_frame(wall_ms)),
+            PEACH_RGB,
+        )
+    } else {
+        ("▶ NOW PLAYING".to_string(), TEAL_RGB)
+    };
+    let vol_text = match state.volume {
+        Some(vol) => format!("vol {}", vol.round() as u64),
+        None => String::new(),
+    };
+    inner.push(row(status, status_rgb, true, &vol_text));
+
+    let title_text = crate::app::truncate(title, content_w);
+    inner.push(row(title_text, TEXT_RGB, true, ""));
+
+    inner.push(blank_row());
+
+    let eq_rows: usize = if h >= 18 {
+        5
+    } else if h >= 12 {
+        3
+    } else {
+        0
+    };
+    if eq_rows > 0 {
+        let bars = content_w;
+        let heights = crate::anim::equalizer_heights(anim_ms, bars, eq_rows);
+        for r in (0..eq_rows).rev() {
+            let mut line = String::new();
+            for (i, &height) in heights.iter().enumerate() {
+                if height > r {
+                    let frac = if bars > 1 {
+                        i as f64 / (bars - 1) as f64
+                    } else {
+                        0.0
+                    };
+                    line.push_str(&paint_styled(
+                        "█",
+                        crate::anim::gradient_at(frac),
+                        enabled,
+                        false,
+                    ));
+                } else {
+                    line.push(' ');
+                }
+            }
+            inner.push(line);
+        }
+        inner.push(blank_row());
+    }
+
+    if let Some(pos) = state.position {
+        let dur = state.duration.filter(|d| *d > 0.0);
+        let right = dur
+            .map(crate::anim::format_clock)
+            .unwrap_or_else(|| "LIVE".to_string());
+        inner.push(row(crate::anim::format_clock(pos), TEXT_RGB, false, &right));
+        if let Some(dur) = dur {
+            let frac = (pos / dur).clamp(0.0, 1.0);
+            let filled = (frac * content_w as f64).round() as usize;
+            let bar = format!(
+                "{}{}",
+                paint_styled(&"█".repeat(filled.min(content_w)), TEAL_RGB, enabled, false),
+                paint_styled(
+                    &"░".repeat(content_w.saturating_sub(filled)),
+                    OVERLAY_RGB,
+                    enabled,
+                    false
+                )
+            );
+            inner.push(bar);
+        }
+    }
+
+    // Wrap the inner rows in the panel border.
+    let border = |s: &str| paint_styled(s, OVERLAY_RGB, enabled, false);
+    let mut panel: Vec<String> = Vec::new();
+    if panel_w >= 2 {
+        panel.push(format!(
+            "{}{}{}",
+            left_pad,
+            border("╭"),
+            border(&format!("{}{}", "─".repeat(panel_w - 2), "╮"))
+        ));
+        for line in &inner {
+            panel.push(format!(
+                "{}{}{}{}{}{}",
+                left_pad,
+                border("│"),
+                " ".repeat(pad),
+                line,
+                " ".repeat(pad),
+                border("│")
+            ));
+        }
+        panel.push(format!(
+            "{}{}{}",
+            left_pad,
+            border("╰"),
+            border(&format!("{}{}", "─".repeat(panel_w - 2), "╯"))
+        ));
+    } else {
+        panel = inner;
+    }
+
+    let footer = if has_ipc {
+        "space pause · ←→ seek · ↑↓ volume · m mute · f fullscreen · n/p next/prev · q stop"
+    } else {
+        "q stop · focus the player window for controls"
+    };
+    let footer = crate::app::truncate(footer, w.saturating_sub(2).max(1));
+    let footer_line = format!(
+        "{}{}",
+        " ".repeat(w.saturating_sub(footer.chars().count()) / 2),
+        paint_styled(&footer, SUBTEXT_RGB, enabled, false)
+    );
+
+    let mut block = panel;
+    block.push(String::new());
+    block.push(footer_line);
+
+    if h == 0 || block.len() >= h {
+        block.truncate(h.max(1));
+        return block;
+    }
+    let top = (h - block.len()) / 2;
+    let bottom = h - block.len() - top;
+    let mut lines = vec![String::new(); top];
+    lines.extend(block);
+    lines.extend(vec![String::new(); bottom]);
+    lines
+}
+
+fn signal_group(child: &std::process::Child, signal: &str) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let _ = std::process::Command::new("kill")
+                .args([signal, &format!("-{pid}")])
+                .status();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child, signal);
+    }
+}
+
+/// Draw the now-playing animation (and relay keys to mpv over IPC) until the
+/// player exits. The TUI stays in its alternate screen underneath; the
+/// caller sets `TUI_SUSPENDED` so the main loop repaints from scratch.
+async fn run_now_playing(
+    child: &mut std::process::Child,
+    title: &str,
+    ipc: Option<(
+        std::sync::Arc<std::sync::Mutex<crate::progress::PlaybackState>>,
+        tokio::sync::mpsc::UnboundedSender<String>,
+    )>,
+) -> Result<std::process::ExitStatus> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut anim_ms: u64 = 0;
+    let mut quit_at: Option<Instant> = None;
+    let mut term_sent = false;
+    let mut kill_sent = false;
+    // Previously drawn lines, for diffing: repainting the whole screen ten
+    // times a second flickers badly, so only lines that changed are
+    // rewritten (each positioned explicitly — in raw mode a bare `\n` does
+    // not return the carriage, which staircases the frame diagonally).
+    let mut prev_lines: Vec<String> = Vec::new();
+    let mut prev_size = (0u16, 0u16);
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = execute!(stdout(), Clear(ClearType::All));
+            return Ok(status);
+        }
+
+        // `q` asked politely (IPC quit) and nothing happened: escalate.
+        if let Some(q) = quit_at {
+            let elapsed = q.elapsed();
+            if elapsed > Duration::from_secs(2) && !term_sent {
+                signal_group(child, "-TERM");
+                #[cfg(not(unix))]
+                let _ = child.kill();
+                term_sent = true;
+            }
+            if elapsed > Duration::from_secs(4) && !kill_sent {
+                signal_group(child, "-KILL");
+                let _ = child.kill();
+                kill_sent = true;
+            }
+        }
+
+        let snapshot = ipc
+            .as_ref()
+            .map(|(state, _)| state.lock().unwrap().clone())
+            .unwrap_or_default();
+        let now = Instant::now();
+        if !snapshot.paused {
+            anim_ms += now.duration_since(last).as_millis() as u64;
+        }
+        last = now;
+
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let frame_lines = now_playing_lines(
+            title,
+            &snapshot,
+            ipc.is_some(),
+            anim_ms,
+            start.elapsed().as_millis() as u64,
+            w,
+            h,
+        );
+        if (w, h) != prev_size {
+            execute!(stdout(), Clear(ClearType::All))?;
+            prev_lines.clear();
+            prev_size = (w, h);
+        }
+        for (i, line) in frame_lines.iter().enumerate() {
+            if prev_lines.get(i) != Some(line) {
+                execute!(
+                    stdout(),
+                    MoveTo(0, i as u16),
+                    Clear(ClearType::CurrentLine),
+                    Print(line)
+                )?;
+            }
+        }
+        prev_lines = frame_lines;
+
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == event::KeyEventKind::Release {
+                    continue;
+                }
+                match playback_command(&key) {
+                    Some(PlaybackCommand::Quit) => {
+                        if quit_at.is_none() {
+                            if let Some((_, tx)) = &ipc {
+                                let _ = tx.send(ipc_json(serde_json::json!(["quit"])));
+                            }
+                            quit_at = Some(Instant::now());
+                        }
+                    }
+                    Some(PlaybackCommand::Ipc(cmd)) => {
+                        if let Some((_, tx)) = &ipc {
+                            let _ = tx.send(cmd);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+/// Run a media player, returning its exit status.
+///
+/// With `animated`, the TUI is not suspended for the player's raw log: the
+/// player runs quietly in its own process group (stdin/stdout/stderr to
+/// null — mpv errors still land in its `--log-file` where one is passed)
+/// while [`run_now_playing`] draws the animation and forwards keys to mpv
+/// over IPC. Without it, the historic behaviour: suspend the TUI and let
+/// the player own the terminal. Editors and the updater keep using
+/// [`launch_external_status`] either way.
+pub async fn launch_player_status(
+    mut args: Vec<String>,
+    title: &str,
+    animated: bool,
+) -> Result<std::process::ExitStatus> {
+    if args.is_empty() {
+        anyhow::bail!("no command to run");
+    }
+    if !animated {
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        return launch_external_status(&refs).await;
+    }
+
+    let socket = ensure_mpv_ipc_arg(&mut args);
+    let mut cmd = std::process::Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            TUI_SUSPENDED.store(true, Ordering::Relaxed);
+            return Err(e).context(format!("failed to run {}", args[0]));
+        }
+    };
+
+    let ipc = socket.map(crate::progress::spawn_ipc_session);
+    let _ = execute!(stdout(), Hide);
+    let result = run_now_playing(&mut child, title, ipc).await;
+    let _ = execute!(stdout(), Show);
+    TUI_SUSPENDED.store(true, Ordering::Relaxed);
+    result
+}
+
+/// Run a media player and discard its exit status (see
+/// [`launch_player_status`]).
+pub async fn launch_player(args: Vec<String>, title: &str, animated: bool) -> Result<()> {
+    launch_player_status(args, title, animated)
+        .await
+        .map(|_| ())
+}
+
+/// The most useful line from a player's log for a status-bar error: the last
+/// line that mentions an error or a failed open. `None` when the log tells
+/// us nothing (a clean quit, or an empty file).
+pub fn playback_error_summary(log: &str) -> Option<String> {
+    for line in log.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.contains("error")
+            || trimmed.contains("Failed to open")
+            || trimmed.contains("No video or audio streams selected")
+        {
+            return Some(crate::app::truncate(trimmed, 160));
+        }
+    }
+    None
+}
+
+/// Spawn an external process in the background (no TUI suspend). Standard
+/// output/error go to null so a detached player's log lines cannot scribble
+/// over the TUI that stays on screen (e.g. Twitch Watch + Chat).
 pub fn spawn_detached(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
     }
     tokio::process::Command::new(args[0])
         .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()?;
     Ok(())
 }
@@ -681,5 +1164,200 @@ mod tests {
         assert!(other.exists(), "non-mpv cache files are not ours");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ipc_of(cmd: &PlaybackCommand) -> serde_json::Value {
+        match cmd {
+            PlaybackCommand::Ipc(s) => serde_json::from_str(s).unwrap(),
+            PlaybackCommand::Quit => panic!("expected an IPC command, got Quit"),
+        }
+    }
+
+    #[test]
+    fn playback_keys_map_to_mpv_commands() {
+        assert_eq!(
+            playback_command(&key(KeyCode::Char('q'))),
+            Some(PlaybackCommand::Quit)
+        );
+        assert_eq!(
+            playback_command(&key(KeyCode::Esc)),
+            Some(PlaybackCommand::Quit)
+        );
+        assert_eq!(
+            playback_command(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(PlaybackCommand::Quit)
+        );
+        assert_eq!(
+            ipc_of(&playback_command(&key(KeyCode::Char(' '))).unwrap()),
+            serde_json::json!({"command": ["cycle", "pause"]})
+        );
+        assert_eq!(
+            ipc_of(&playback_command(&key(KeyCode::Right)).unwrap()),
+            serde_json::json!({"command": ["seek", 10, "relative"]})
+        );
+        assert_eq!(
+            ipc_of(&playback_command(&key(KeyCode::Left)).unwrap()),
+            serde_json::json!({"command": ["seek", -10, "relative"]})
+        );
+        // Ctrl+arrow seeks a minute.
+        assert_eq!(
+            ipc_of(
+                &playback_command(&KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL)).unwrap()
+            ),
+            serde_json::json!({"command": ["seek", 60, "relative"]})
+        );
+        assert_eq!(
+            ipc_of(&playback_command(&key(KeyCode::Up)).unwrap()),
+            serde_json::json!({"command": ["add", "volume", 5]})
+        );
+        assert_eq!(
+            ipc_of(&playback_command(&key(KeyCode::Char('m'))).unwrap()),
+            serde_json::json!({"command": ["cycle", "mute"]})
+        );
+        assert_eq!(playback_command(&key(KeyCode::Char('z'))), None);
+    }
+
+    #[test]
+    fn mpv_detection_handles_paths() {
+        assert!(is_mpv_command("mpv"));
+        assert!(is_mpv_command("/usr/bin/mpv"));
+        assert!(is_mpv_command("mpv.exe"));
+        assert!(!is_mpv_command("streamlink"));
+        assert!(!is_mpv_command("/usr/bin/mpv-extra"));
+    }
+
+    #[test]
+    fn ensure_ipc_arg_adds_socket_once_for_mpv_only() {
+        let mut args = vec!["mpv".to_string(), "https://youtu.be/x".to_string()];
+        let socket = ensure_mpv_ipc_arg(&mut args).unwrap();
+        assert!(args.iter().any(|a| a.contains("--input-ipc-server=")));
+        // A second call reuses the socket it added.
+        let again = ensure_mpv_ipc_arg(&mut args).unwrap();
+        assert_eq!(socket, again);
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.contains("--input-ipc-server="))
+                .count(),
+            1
+        );
+
+        // An existing socket (watch-progress) is honoured as-is.
+        let mut args = vec![
+            "mpv".to_string(),
+            "--input-ipc-server=/tmp/existing.sock".to_string(),
+        ];
+        assert_eq!(
+            ensure_mpv_ipc_arg(&mut args),
+            Some(Path::new("/tmp/existing.sock").to_path_buf())
+        );
+
+        // streamlink launches get nothing injected.
+        let mut args = vec!["streamlink".to_string()];
+        assert_eq!(ensure_mpv_ipc_arg(&mut args), None);
+        assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn error_summary_picks_the_last_error_line() {
+        let log = "Everything fine so far\n\
+                   [ffmpeg] https: HTTP error 403 Forbidden\n\
+                   Failed to open https://example.invalid/videoplayback\n\
+                   No video or audio streams selected.\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(
+            summary.contains("No video or audio streams selected"),
+            "{summary}"
+        );
+        assert_eq!(playback_error_summary("all quiet\n"), None);
+        assert_eq!(playback_error_summary(""), None);
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                // Skip until the final (alphabetic) byte of the sequence.
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn now_playing_frame_shows_title_progress_and_hints() {
+        let mut state = crate::progress::PlaybackState {
+            position: Some(65.0),
+            duration: Some(600.0),
+            paused: false,
+            volume: Some(80.0),
+            connected: true,
+            finished: false,
+        };
+        let lines = now_playing_lines("A Great Video", &state, true, 1000, 1000, 100, 24);
+        let text: String = lines
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("NOW PLAYING"), "{text}");
+        assert!(text.contains("A Great Video"), "{text}");
+        assert!(text.contains("╭"), "panel border present: {text}");
+        assert!(text.contains("1:05"), "{text}");
+        assert!(text.contains("10:00"), "{text}");
+        assert!(text.contains("vol 80"), "{text}");
+        assert!(text.contains("space pause"), "{text}");
+        assert!(text.contains("q stop"), "{text}");
+        // No line is wider than the terminal.
+        for line in &lines {
+            let visible = strip_ansi(line);
+            assert!(visible.chars().count() <= 100, "line too wide: {visible:?}");
+        }
+
+        state.paused = true;
+        let lines = now_playing_lines("A Great Video", &state, true, 1000, 1000, 100, 24);
+        let text: String = lines
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("PAUSED"), "{text}");
+
+        // Without IPC (streamlink) the footer says to focus the player window.
+        state.connected = false;
+        state.position = None;
+        let lines = now_playing_lines("Live", &state, false, 0, 0, 80, 24);
+        let text: String = lines
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("focus the player window"), "{text}");
+        assert!(!text.contains("Buffering"), "{text}");
+    }
+
+    #[test]
+    fn now_playing_frame_buffers_before_first_position() {
+        let state = crate::progress::PlaybackState {
+            connected: true,
+            ..Default::default()
+        };
+        let lines = now_playing_lines("Slow Start", &state, true, 0, 300, 80, 24);
+        let text: String = lines
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Buffering"), "{text}");
     }
 }

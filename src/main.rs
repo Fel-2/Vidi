@@ -1,3 +1,4 @@
+mod anim;
 mod app;
 mod chat;
 mod config;
@@ -265,6 +266,7 @@ async fn run_app(
     deep_link: Option<models::Video>,
 ) -> Result<()> {
     if let Some(video) = deep_link {
+        app.dismiss_splash();
         events::play_video_directly(app, &video).await;
     }
     loop {
@@ -298,7 +300,11 @@ async fn run_app(
             while event::poll(Duration::ZERO)? {
                 let _ = event::read();
             }
-        } else if event::poll(Duration::from_millis(100))? {
+        } else if event::poll(Duration::from_millis(if app.splash_active() {
+            40
+        } else {
+            100
+        }))? {
             match event::read()? {
                 Event::Key(key) => events::handle_key(app, key).await,
                 Event::Mouse(m) => events::handle_mouse(app, m).await,

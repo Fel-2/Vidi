@@ -10,15 +10,8 @@ use ratatui::{
 
 use super::{BLUE, LAVENDER, MAUVE, PEACH, SUBTEXT, TEAL};
 
-// ── ASCII art logo ────────────────────────────────────────────────────────────
-const YV_ART: &[&str] = &[
-    "██╗░░██╗██╗██████╗░██╗",
-    "██║░░██║██║██╔══██╗██║",
-    "╚██╗██╔╝██║██║░░██║██║",
-    "░████╔╝░██║██║░░██║██║",
-    "░╚██╔╝░░██║██████╔╝██║",
-    "░░╚═╝░░░╚═╝╚═════╝░╚═╝",
-];
+// ── ASCII art logo (shared with the splash screen) ──────────────────────────
+use crate::anim::LOGO_ART as YV_ART;
 
 const YOUTUBE_MENU_DISPLAY: &[&str] = &[
     "🔴  Live Now",

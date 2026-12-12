@@ -65,6 +65,8 @@ A terminal UI for YouTube, Twitch, Kick and PeerTube, written in Rust.
 - Save/unsave videos to a local watchlist
 - Fuzzy filter bar on all list screens (`/`, vim-style)
 - Help overlay on `?`
+- 🎬 Animated splash screen on launch (~1.5 s, any key skips; `SPLASH_SCREEN: false` in `vidi.conf` disables)
+- 🎞 Now-playing animation while media plays — equalizer, title and progress in the terminal instead of mpv's raw log (`PLAYBACK_ANIMATION: false` restores the player's own terminal output)
 - Update check on launch, with a prompt to install the latest release (`CHECK_UPDATES: false` disables)
 
 ## Dependencies
@@ -112,7 +114,7 @@ Config files are created automatically on first run:
 
 | File | Purpose |
 |------|---------|
-| `~/.config/vidi/vidi.conf` | Player, quality, result limits, `PLATFORMS`, `WATCH_PROGRESS`, `SPONSORBLOCK`, `YTDLP_CLIENT`, `CHECK_UPDATES` |
+| `~/.config/vidi/vidi.conf` | Player, quality, result limits, `PLATFORMS`, `WATCH_PROGRESS`, `SPONSORBLOCK`, `YTDLP_CLIENT`, `CHECK_UPDATES`, `SPLASH_SCREEN`, `PLAYBACK_ANIMATION` |
 | `~/.config/vidi/subscriptions` | YouTube channel URLs (one per line) |
 | `~/.config/vidi/twitch.conf` | Twitch player and quality settings |
 | `~/.config/vidi/twitch_subs` | Twitch usernames (one per line) |
@@ -153,6 +155,40 @@ scripts/name-subscriptions.py
 
 It reuses the cache where possible and only calls `yt-dlp` (4 at a time) for
 names it doesn't already know. The original is backed up to `subscriptions.bak`.
+
+## Splash screen and playback animation
+
+On launch vidi shows a short animated splash — gradient logo, equalizer,
+version — for about 1.5 seconds. Press any key to skip it, or set
+`SPLASH_SCREEN: false` in `vidi.conf` to turn it off entirely. A deep link
+(`vidi <url-or-id>`) skips the splash and plays right away.
+
+While media plays, the terminal shows a now-playing animation instead of
+the player's raw log output: an equalizer (frozen while paused), the title,
+elapsed/total time with a progress bar (polled from mpv's IPC socket), and
+the volume. Playback keys work from the terminal:
+
+| Key | Action |
+|-----|--------|
+| `Space` | Pause / resume |
+| `←` / `→` | Seek ∓10 s (`Ctrl` = 60 s) |
+| `↑` / `↓`, `+` / `-` | Volume up / down |
+| `m` | Mute |
+| `f` | Fullscreen |
+| `n` / `p` | Next / previous entry (playlists, queue) |
+| `q`, `Esc`, `Ctrl-C` | Stop playback and return to vidi |
+
+These keys apply where vidi launches mpv directly — YouTube, Twitch VODs
+and live archives, Kick VODs, Play All and the queue. Twitch/Kick live
+streams played through streamlink have no IPC channel back to the player,
+so there `q` stops playback and the remaining controls are the player's
+own window. If a launch fails immediately, the player's error line from
+its log file is shown in the status bar rather than a silent flash of
+animation.
+
+Set `PLAYBACK_ANIMATION: false` in `vidi.conf` to restore the old
+behaviour: vidi suspends and the player owns the terminal with its raw
+log output. (Editors opened from vidi suspend the TUI either way.)
 
 ## Playback and downloads
 

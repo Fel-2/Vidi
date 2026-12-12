@@ -29,6 +29,11 @@ pub struct YoutubeConfig {
     pub show_shorts: bool,
     /// Check for a newer release on launch and offer to install it.
     pub check_updates: bool,
+    /// Show the animated splash screen on launch (any key skips it).
+    pub splash_screen: bool,
+    /// Show a now-playing animation in the terminal while media plays,
+    /// instead of the player's raw log output.
+    pub playback_animation: bool,
 }
 
 impl Default for YoutubeConfig {
@@ -51,6 +56,8 @@ impl Default for YoutubeConfig {
             ytdlp_client: crate::player::YTDLP_CLIENTS.to_string(),
             show_shorts: false,
             check_updates: true,
+            splash_screen: true,
+            playback_animation: true,
         }
     }
 }
@@ -450,6 +457,12 @@ pub fn load_youtube_config() -> Result<YoutubeConfig> {
     if let Some(v) = parse_kv(&content, "CHECK_UPDATES") {
         cfg.check_updates = v.to_lowercase() == "true";
     }
+    if let Some(v) = parse_kv(&content, "SPLASH_SCREEN") {
+        cfg.splash_screen = v.to_lowercase() == "true";
+    }
+    if let Some(v) = parse_kv(&content, "PLAYBACK_ANIMATION") {
+        cfg.playback_animation = v.to_lowercase() == "true";
+    }
     Ok(cfg)
 }
 
@@ -659,6 +672,12 @@ pub fn write_default_youtube_config() -> Result<()> {
          SHOW_SHORTS: false\n\
          # Check for a newer release on launch and offer to install it:\n\
          CHECK_UPDATES: true\n\
+         # Animated splash screen on launch (any key skips it):\n\
+         SPLASH_SCREEN: true\n\
+         # Show a now-playing animation in the terminal while media plays,\n\
+         # instead of mpv's raw log output (space pause, arrows seek/volume,\n\
+         # q stops). Set to false to watch the player's own terminal output:\n\
+         PLAYBACK_ANIMATION: true\n\
          # Platforms shown on the start screen (comma-separated).\n\
          # Valid: {}. Omit this line to show all:\n\
          PLATFORMS: {}\n\
@@ -787,6 +806,8 @@ mod tests {
         assert_eq!(cfg.video_quality, "1080");
         assert!(cfg.update_recent);
         assert_eq!(cfg.no_of_recent, 30);
+        assert!(cfg.splash_screen);
+        assert!(cfg.playback_animation);
     }
 
     #[test]

@@ -368,6 +368,10 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
 /// Translate mouse input into navigation. Scroll wheel moves the selection up
 /// or down, reusing the existing key handlers so behaviour stays consistent.
 pub async fn handle_mouse(app: &mut App, m: MouseEvent) {
+    if app.splash_active() {
+        app.dismiss_splash();
+        return;
+    }
     let code = match m.kind {
         MouseEventKind::ScrollUp => KeyCode::Up,
         MouseEventKind::ScrollDown => KeyCode::Down,
@@ -404,6 +408,17 @@ fn apply_keybindings(key: event::KeyEvent, kb: &config::Keybindings) -> event::K
 }
 
 pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
+    // The splash screen eats its first keypress: any key skips it (Ctrl-C
+    // still quits), and the key is not replayed into the menu underneath.
+    if app.splash_active() {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            app.should_quit = true;
+        } else {
+            app.dismiss_splash();
+        }
+        return;
+    }
+
     // Clear status messages on any keypress
     if app.message.is_some() && !matches!(app.message, Some((_, MessageKind::Error))) {
         app.clear_message();

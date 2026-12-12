@@ -308,8 +308,8 @@ async fn item_shortcut(app: &mut App, code: KeyCode, item: ListItem) {
             KeyCode::Char('p') => {
                 let quality = app.config.youtube.video_quality.clone();
                 let args = player::mpv_watch_args(&vod.url, &vod.title, &quality, "");
-                let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                let _ = player::launch_external(&args_str).await;
+                let animated = app.config.youtube.playback_animation;
+                let _ = player::launch_player(args, &vod.title.clone(), animated).await;
             }
             KeyCode::Char('d') => {
                 let url = vod.url.clone();
@@ -842,8 +842,13 @@ async fn handle_list_item_select(app: &mut App, item: ListItem, context: ListCon
                         yt,
                     ));
                 }
-                let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                let _ = player::launch_external(&args_str).await;
+                let title = app
+                    .queue
+                    .first()
+                    .map(|v| v.title.clone())
+                    .unwrap_or_else(|| "Queue".to_string());
+                let animated = app.config.youtube.playback_animation;
+                let _ = player::launch_player(args, &title, animated).await;
                 if app.config.youtube.update_recent {
                     for v in &app.queue {
                         youtube::add_to_recent(v, app.config.youtube.no_of_recent).ok();
