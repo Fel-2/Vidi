@@ -173,8 +173,7 @@ pub(super) async fn watch_kick_stream(app: &mut App, stream: &KickStream, detach
     }
 }
 
-/// Watch a Kick VOD. Kick only serves live HLS, so this does not track
-/// resume progress.
+/// Watch a Kick VOD, resuming and tracking progress via mpv IPC like YouTube.
 pub(super) async fn watch_kick_vod(app: &mut App, vod: &KickVod) {
     let quality = player::live_quality(&app.config.kick.quality);
     let resolved = player::resolve_stream_url(&vod.url, &quality).await;
@@ -187,7 +186,16 @@ pub(super) async fn watch_kick_vod(app: &mut App, vod: &KickVod) {
         }
     };
 
-    let args = player::mpv_watch_args(&playback_url, &vod.title, &quality, "");
+    let mut args = player::mpv_watch_args(&playback_url, &vod.title, &quality, "");
+    if app.config.youtube.watch_progress && !vod.id.is_empty() {
+        let key = format!("kickvod_{}", vod.id);
+        if let Some(start) = crate::progress::resume_position(&key) {
+            args.push(format!("--start={}", start as u64));
+        }
+        let socket = crate::progress::socket_path();
+        args.extend(crate::progress::mpv_ipc_args(&socket));
+        tokio::spawn(crate::progress::track(socket, key));
+    }
     let animated = app.config.youtube.playback_animation;
     let _ = player::launch_player(args, &vod.title.clone(), animated).await;
 }

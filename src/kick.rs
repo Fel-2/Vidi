@@ -218,49 +218,52 @@ pub async fn search(cfg: &KickConfig, query: &str) -> Result<Vec<KickStream>> {
 // VODs
 // ---------------------------------------------------------------------------
 
+fn vod_from_entry(slug: &str, v: &Value) -> KickVod {
+    let id = v
+        .get("id")
+        .map(|i| i.to_string().trim_matches('"').to_string())
+        .unwrap_or_default();
+    let uuid = str_at(v, "/video/uuid");
+    let live = v.get("is_live").and_then(|b| b.as_bool()).unwrap_or(false);
+    // Kick reports VOD duration in milliseconds.
+    let secs = u64_at(v, "/duration") / 1000;
+    let url = if uuid.is_empty() {
+        format!("{}/{}?video={}", WEB_BASE, slug, id)
+    } else {
+        format!("{}/{}/videos/{}", WEB_BASE, slug, uuid)
+    };
+    KickVod {
+        url,
+        title: str_at(v, "/session_title"),
+        duration: if live {
+            "LIVE".to_string()
+        } else {
+            fmt_duration_secs(secs)
+        },
+        upload_date: str_at(v, "/created_at")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        thumbnail: str_at(v, "/thumbnail/src"),
+        view_count: u64_at(v, "/viewer_count").max(u64_at(v, "/views")),
+        id,
+        game: v
+            .get("categories")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .map(|c| str_at(c, "/name"))
+            .unwrap_or_default(),
+    }
+}
+
 /// A channel's recent VODs. Entries still airing are marked live.
 pub async fn fetch_vods(cfg: &KickConfig, slug: &str) -> Result<Vec<KickVod>> {
     let url = format!("{}/v2/channels/{}/videos", API_BASE, slug);
     let json = get_json(cfg, &url).await?;
     let arr = json.as_array().cloned().unwrap_or_default();
 
-    let vods = arr
-        .iter()
-        .map(|v| {
-            let id = v
-                .get("id")
-                .map(|i| i.to_string().trim_matches('"').to_string())
-                .unwrap_or_default();
-            let live = v.get("is_live").and_then(|b| b.as_bool()).unwrap_or(false);
-            // Kick reports VOD duration in milliseconds.
-            let secs = u64_at(v, "/duration") / 1000;
-            KickVod {
-                url: format!("{}/{}?video={}", WEB_BASE, slug, id),
-                title: str_at(v, "/session_title"),
-                duration: if live {
-                    "LIVE".to_string()
-                } else {
-                    fmt_duration_secs(secs)
-                },
-                upload_date: str_at(v, "/created_at")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-                thumbnail: str_at(v, "/thumbnail/src"),
-                view_count: u64_at(v, "/viewer_count").max(u64_at(v, "/views")),
-                id,
-                game: v
-                    .get("categories")
-                    .and_then(|c| c.as_array())
-                    .and_then(|c| c.first())
-                    .map(|c| str_at(c, "/name"))
-                    .unwrap_or_default(),
-            }
-        })
-        .collect();
-
-    Ok(vods)
+    Ok(arr.iter().map(|v| vod_from_entry(slug, v)).collect())
 }
 
 fn fmt_duration_secs(secs: u64) -> String {
@@ -461,5 +464,41 @@ mod tests {
         assert_eq!(s.slug, "x");
         assert_eq!(s.category, "");
         assert!(s.is_live);
+    }
+
+    #[test]
+    fn vod_entry_uses_video_uuid_url() {
+        let entry = serde_json::json!({
+            "id": 143618911,
+            "is_live": false,
+            "duration": 41929000,
+            "session_title": "A stream",
+            "created_at": "2026-12-13 19:08:03",
+            "video": { "uuid": "01a270cd-fac8-71fa-94f6-f3f3c0af0ee8" }
+        });
+        let v = vod_from_entry("xqc", &entry);
+        assert_eq!(
+            v.url,
+            "https://kick.com/xqc/videos/01a270cd-fac8-71fa-94f6-f3f3c0af0ee8"
+        );
+        assert_eq!(v.id, "143618911");
+        assert_eq!(v.duration, "11:38:49");
+        assert_eq!(v.title, "A stream");
+    }
+
+    #[test]
+    fn live_vod_entry_is_marked_live() {
+        let entry = serde_json::json!({
+            "id": 42,
+            "is_live": true,
+            "duration": 1000,
+            "video": { "uuid": "01a02882-5428-7ea1-9237-97f070aab4cc" }
+        });
+        let v = vod_from_entry("someone", &entry);
+        assert_eq!(v.duration, "LIVE");
+        assert_eq!(
+            v.url,
+            "https://kick.com/someone/videos/01a02882-5428-7ea1-9237-97f070aab4cc"
+        );
     }
 }

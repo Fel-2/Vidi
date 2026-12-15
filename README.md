@@ -48,7 +48,7 @@ A terminal UI for YouTube, Twitch, Kick and PeerTube, written in Rust.
 - 🔥 Top live streams (Kick directory)
 - 🗂 Browse categories → live streams per category
 - ➕ Follow / unfollow channels in-app (writes `kick_subs`)
-- 🎬 VOD browsing with durations and thumbnails; download or open in browser
+- 🎬 VOD browsing with durations, thumbnails and resume; watch in mpv, download or open in browser
 
 **PeerTube**
 - 🌐 Pick your instance on first use (prefilled, saved to `peertube.conf`, changeable any time from the menu)
@@ -242,14 +242,6 @@ Single-key overrides can be set in `vidi.conf` (`KEY_UP`, `KEY_DOWN`, `KEY_SELEC
 `KEY_BACK`, `KEY_QUIT`, `KEY_PAGE_UP`, `KEY_PAGE_DOWN`). Arrow and vim keys always work.
 
 ## Troubleshooting
-
-### Kick VODs start from the live edge and cannot be scrubbed
-
-Kick serves recorded videos as a live-style HLS playlist, so mpv sees an
-unseekable stream: playback begins near the live edge and the position cannot be
-moved. `WATCH_PROGRESS` does not apply to Kick VODs for the same reason — the
-reported length is only the buffered window. Use **Download** to keep a copy you
-can seek through locally.
 
 ### A video occasionally fails to start
 
