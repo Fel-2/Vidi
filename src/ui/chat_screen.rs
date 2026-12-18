@@ -1,5 +1,3 @@
-//! Twitch chat rendering.
-
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},

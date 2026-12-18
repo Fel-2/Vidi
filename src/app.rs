@@ -5,10 +5,6 @@ use crate::models::{
 };
 use tokio::sync::mpsc;
 
-// ---------------------------------------------------------------------------
-// App-level events (from async tasks → main loop)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug)]
 pub enum AppEvent {
     VideoResults {
@@ -36,9 +32,7 @@ pub enum AppEvent {
     ChatMessage {
         user: String,
         text: String,
-        /// Username display colour as RGB (from IRC tags, or a hashed fallback).
         color: (u8, u8, u8),
-        /// Rendered badge glyphs (broadcaster/mod/vip/sub), empty if none.
         badges: String,
     },
     ChatConnected,
@@ -46,27 +40,22 @@ pub enum AppEvent {
     Error(String),
     StatusMessage(String),
     DownloadStarted(String),
-    /// Subscription feed first-load results, with optional Load More config.
     SubFeedResults {
         items: Vec<Video>,
         load_more: Option<SubFeedLoadMore>,
         title: String,
     },
-    /// Background refresh of the subscription feed finished — update the list
-    /// in place if the user is still looking at it.
     SubFeedRefreshed {
         items: Vec<Video>,
         load_more: Option<SubFeedLoadMore>,
         title: String,
     },
-    /// Subscription feed "Load More" results — merges with the existing list.
     SubFeedMoreResults {
         new_items: Vec<Video>,
         existing_items: Vec<Video>,
         load_more: Option<SubFeedLoadMore>,
         title: String,
     },
-    /// Channel tab "Load More" results — merges with the existing list.
     ChannelTabMoreResults {
         new_items: Vec<Video>,
         existing_items: Vec<Video>,
@@ -74,22 +63,14 @@ pub enum AppEvent {
         title: String,
         context: ListContext,
     },
-    /// Thumbnail downloaded to disk and ready to display.
     PreviewReady {
         video_id: String,
     },
-    /// Thumbnail could not be fetched; drop the in-flight entry so a later
-    /// selection can try again.
     PreviewFailed {
         video_id: String,
     },
-    /// A newer release is available; carries its tag.
     UpdateAvailable(String),
 }
-
-// ---------------------------------------------------------------------------
-// What to do when an item is selected from a list
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum ListContext {
@@ -99,34 +80,23 @@ pub enum ListContext {
     KickStreamActions,
     KickVodActions,
     SelectChannelForVods,
-    /// Kick channel picker before the (single) VOD list.
     SelectKickChannelForVods,
-    /// Twitch VOD-type chooser for a given channel login (Archives/Highlights/…).
     SelectVodType(String),
     SelectChannelToBrowse,
     SelectPeertubeChannel,
-    /// Twitch category list — selecting a game opens its live streams.
     SelectGameForStreams,
-    /// Kick category list — selecting one opens its live streams.
     SelectKickCategory,
     CustomPlaylistActions,
     SearchHistory,
     Miscellaneous,
-    ChannelTab(String), // channel url
-    /// Play-next queue screen (virtual play/clear rows + queued videos).
+    ChannelTab(String),
     Queue,
-    /// Update prompt for the given release tag.
     UpdatePrompt(String),
 }
 
-// ---------------------------------------------------------------------------
-// Screen definitions
-// ---------------------------------------------------------------------------
-
-/// Cached thumbnail state for a video.
 #[derive(Debug, Clone)]
 pub struct PreviewEntry {
-    pub ready: bool, // image has been downloaded to disk
+    pub ready: bool,
     pub retry_at: Option<std::time::Instant>,
 }
 
@@ -140,9 +110,7 @@ pub struct ListScreen {
     pub selected: usize,
     pub context: ListContext,
     pub scroll_offset: usize,
-    /// When set, a "Load More" button appears at the bottom of the list.
     pub load_more: Option<SubFeedLoadMore>,
-    /// Channel tab "Load More" (for Videos, Shorts, Streams, Playlists tabs).
     pub channel_load_more: Option<ChannelTabLoadMore>,
 }
 
@@ -162,7 +130,6 @@ impl ListScreen {
         }
     }
 
-    /// Total navigable rows = filtered items + 1 if any Load More is present.
     pub fn total_rows(&self) -> usize {
         let has_load_more = self.load_more.is_some() || self.channel_load_more.is_some();
         self.filtered_items().len() + if has_load_more { 1 } else { 0 }
@@ -181,8 +148,6 @@ impl ListScreen {
     }
 }
 
-/// Match `needle` (already lowercased) against `haystack` as a substring, or
-/// failing that as a subsequence, so "rst pod" still finds "Rust Podcast".
 pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     let hay = haystack.to_lowercase();
     if hay.contains(needle) {
@@ -212,8 +177,7 @@ pub enum SearchContext {
     PeertubeSearch,
     PeertubeExploreChannels,
     PeertubeInstance,
-    ChannelSearch(String), // channel url
-    /// Prompt for a file path to import subscriptions from.
+    ChannelSearch(String),
     ImportSubscriptions,
 }
 
@@ -299,11 +263,6 @@ pub enum Screen {
     TwitchChat(ChatScreen),
 }
 
-// ---------------------------------------------------------------------------
-// Terminal graphics protocol
-// ---------------------------------------------------------------------------
-
-/// Which inline-image protocol the host terminal supports, detected at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsProtocol {
     Kitty,
@@ -331,20 +290,12 @@ impl GraphicsProtocol {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Message kind
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageKind {
     Info,
     Error,
     Success,
 }
-
-// ---------------------------------------------------------------------------
-// App state
-// ---------------------------------------------------------------------------
 
 pub struct App {
     pub screen_stack: Vec<Screen>,
@@ -356,27 +307,16 @@ pub struct App {
     pub should_quit: bool,
     pub saved_ids: std::collections::HashSet<String>,
     pub watched_ids: std::collections::HashSet<String>,
-    /// Thumbnail preview cache keyed by video ID.
     pub preview_cache: std::collections::HashMap<String, PreviewEntry>,
-    /// video_id of the kitty image currently on screen, if any.
     pub kitty_displayed: Option<String>,
-    /// (x, y, w, h) in terminal cells of the thumbnail area (set during render).
     pub preview_thumb_area: Option<(u16, u16, u16, u16)>,
-    /// Inline-image protocol supported by the host terminal.
     pub graphics: GraphicsProtocol,
-    /// Help overlay visible (toggled with `?`).
     pub show_help: bool,
-    /// Play-next queue (Tab on a list enqueues, played via YouTube → Queue).
     pub queue: Vec<crate::models::Video>,
-    /// Rows visible in the list body, updated on every render.
     pub list_visible_rows: usize,
-    /// When the launch splash screen started, if it is enabled at all.
-    /// The splash dismisses itself after [`SPLASH_DURATION_MS`]; a keypress
-    /// dismisses it sooner.
     pub splash_started: Option<std::time::Instant>,
 }
 
-/// How long the animated splash screen stays up before giving way to the menu.
 pub const SPLASH_DURATION_MS: u64 = 1500;
 
 impl App {
@@ -474,7 +414,6 @@ impl App {
                 let date = if let Some(ts) = v.timestamp {
                     crate::ui::relative_time(ts)
                 } else if !v.upload_date.is_empty() {
-                    // YYYYMMDD → YYYY-MM-DD
                     if v.upload_date.len() == 8 {
                         format!(
                             "{}-{}-{}",
@@ -632,7 +571,6 @@ impl App {
     }
 }
 
-/// Shared row layout for live-stream lists (Twitch and Kick).
 fn stream_display(
     is_live: bool,
     viewers: u64,
@@ -657,7 +595,6 @@ fn stream_display(
     )
 }
 
-/// Shared row layout for VOD lists (Twitch and Kick).
 fn vod_display(upload_date: &str, duration: &str, view_count: u64, title: &str) -> String {
     let views = if view_count > 0 {
         format!("{:>8} 👁", view_count)
@@ -673,7 +610,6 @@ fn vod_display(upload_date: &str, duration: &str, view_count: u64, title: &str) 
     )
 }
 
-/// Resolution options offered by the quality picker, highest first.
 pub fn quality_options() -> Vec<String> {
     ["best", "2160", "1440", "1080", "720", "480", "360", "240"]
         .iter()
@@ -712,7 +648,6 @@ mod tests {
 
     #[test]
     fn truncate_unicode() {
-        // 4 chars, truncate to 3 → 2 chars + ellipsis
         assert_eq!(truncate("café", 3), "ca…");
     }
 

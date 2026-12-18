@@ -1,6 +1,3 @@
-//! Event handling: async app events, keyboard/mouse input, and per-screen
-//! action handlers (one submodule per screen group).
-
 mod actions;
 mod chat_screen;
 mod list;
@@ -14,8 +11,6 @@ use crate::models::{ItemData, ListItem, Video};
 use crate::{config, preview, update};
 use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
-/// Play a single video immediately, bypassing the UI. Used by the CLI
-/// deep-link (`vidi <url-or-id>`); identical to pressing "Watch".
 pub async fn play_video_directly(app: &mut App, video: &Video) {
     actions::video_action_execute(app, video, "Watch").await;
 }
@@ -227,7 +222,6 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
             title,
         } => {
             let items = crate::youtube::apply_shorts_filter(items, show_shorts);
-            // Only swap the list if the user is still on the subscription feed.
             if let Screen::List(ls) = app.current_screen() {
                 if ls.title == title {
                     let selected = ls.selected;
@@ -256,7 +250,6 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
             title,
         } => {
             app.loading = None;
-            // Merge: existing + new, dedup by id, sort by date desc.
             let new_items = crate::youtube::apply_shorts_filter(new_items, show_shorts);
             let mut all = existing_items;
             for v in new_items {
@@ -292,8 +285,6 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
             context,
         } => {
             app.loading = None;
-            // The user can only reach a Shorts tab when SHOW_SHORTS is on, so
-            // this filter never empties an explicitly opened Shorts list.
             let new_items = crate::youtube::apply_shorts_filter(new_items, show_shorts);
             let mut all = existing_items;
             for v in new_items {
@@ -361,12 +352,6 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Key event handler (dispatch by screen)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Translate mouse input into navigation. Scroll wheel moves the selection up
-/// or down, reusing the existing key handlers so behaviour stays consistent.
 pub async fn handle_mouse(app: &mut App, m: MouseEvent) {
     if app.splash_active() {
         app.dismiss_splash();
@@ -380,9 +365,6 @@ pub async fn handle_mouse(app: &mut App, m: MouseEvent) {
     handle_key(app, KeyEvent::new(code, KeyModifiers::NONE)).await;
 }
 
-/// Apply user keybinding overrides by mapping a configured character to its
-/// canonical navigation key. Skipped on text-entry screens so typing still
-/// works. Non-character keys and unmatched characters pass through unchanged.
 fn apply_keybindings(key: event::KeyEvent, kb: &config::Keybindings) -> event::KeyEvent {
     let KeyCode::Char(c) = key.code else {
         return key;
@@ -408,8 +390,6 @@ fn apply_keybindings(key: event::KeyEvent, kb: &config::Keybindings) -> event::K
 }
 
 pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
-    // The splash screen eats its first keypress: any key skips it (Ctrl-C
-    // still quits), and the key is not replayed into the menu underneath.
     if app.splash_active() {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             app.should_quit = true;
@@ -419,7 +399,6 @@ pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
         return;
     }
 
-    // Clear status messages on any keypress
     if app.message.is_some() && !matches!(app.message, Some((_, MessageKind::Error))) {
         app.clear_message();
     }
@@ -428,7 +407,6 @@ pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
         app.show_help = false;
         return;
     }
-    // Text entry: search prompt, or a list with its `/` filter prompt open.
     let text_entry = match app.current_screen() {
         Screen::SearchInput(_) => true,
         Screen::List(ls) => ls.filter_active,
@@ -439,7 +417,6 @@ pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
         return;
     }
 
-    // Translate configured keybindings (except on text-entry screens).
     if !text_entry {
         key = apply_keybindings(key, &app.config.keys);
     }
@@ -507,13 +484,7 @@ pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn chrono_now() -> String {
-    // Compute local time by reading the UTC offset from the TZ environment.
-    // Falls back to a `date` call on the first invocation to determine the offset.
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
     static UTC_OFFSET: OnceLock<i64> = OnceLock::new();
@@ -547,7 +518,6 @@ fn chrono_now() -> String {
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
-/// Copy `text` to the system clipboard via whichever helper is installed.
 pub(crate) fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};

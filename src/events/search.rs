@@ -1,5 +1,3 @@
-//! Search input screen and search execution per context.
-
 use crate::app::{App, AppEvent, ListContext, Screen, SearchContext, SearchInputScreen};
 use crate::{config, peertube, youtube};
 use crossterm::event::{self, KeyCode};

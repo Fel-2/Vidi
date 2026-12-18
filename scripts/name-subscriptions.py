@@ -21,7 +21,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-MAX_WORKERS = 4  # keep modest: each worker spawns a yt-dlp (Python) process
+MAX_WORKERS = 4
 
 
 def config_home() -> Path:
@@ -62,7 +62,6 @@ def resolve_name(url: str) -> str | None:
             return val.strip()
     title = data.get("title")
     if title:
-        # Channel tab titles look like "Name - Videos"; strip the suffix.
         return title.split(" - ")[0].strip()
     return None
 
@@ -80,7 +79,6 @@ def main() -> int:
     lines = sub_path.read_text().splitlines()
     cache = load_cache()
 
-    # Pass 1: figure out which URLs still need a name.
     need: list[str] = []
     for line in lines:
         stripped = line.strip()
@@ -92,7 +90,6 @@ def main() -> int:
         if not has_name and url not in cache:
             need.append(url)
 
-    # Resolve missing names (cache miss) concurrently.
     if need:
         print(f"Resolving {len(need)} channel name(s) via yt-dlp…", file=sys.stderr)
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -102,7 +99,6 @@ def main() -> int:
                 else:
                     print(f"  warn: could not resolve {url}", file=sys.stderr)
 
-    # Pass 2: rewrite the file, preserving comments and blank lines.
     out_lines: list[str] = []
     annotated = 0
     for line in lines:
@@ -113,14 +109,14 @@ def main() -> int:
         parts = stripped.split(None, 1)
         url = parts[0]
         if len(parts) == 2:
-            out_lines.append(line)  # already named
+            out_lines.append(line)
             continue
         name = cache.get(url)
         if name:
             out_lines.append(f"{url}\t{name}")
             annotated += 1
         else:
-            out_lines.append(line)  # leave as-is, retry next run
+            out_lines.append(line)
 
     backup = sub_path.with_suffix(sub_path.suffix + ".bak")
     backup.write_text("\n".join(lines) + "\n")

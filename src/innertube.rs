@@ -1,10 +1,3 @@
-//! Direct YouTube Innertube (`youtubei/v1`) client.
-//!
-//! Fetches list metadata (search, live, channel tabs, playlists) with a
-//! single HTTP request instead of spawning yt-dlp, which is 10–50× faster.
-//! yt-dlp remains the fallback when parsing fails and is still used for
-//! stream URLs and downloads.
-
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
@@ -13,15 +6,9 @@ use crate::models::{Channel, Video};
 const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const CLIENT_VERSION: &str = "2.20250520.01.00";
 
-// ---------------------------------------------------------------------------
-// HTTP plumbing
-// ---------------------------------------------------------------------------
-
 pub(crate) fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        // One connection per parallel fetch: multiplexing the feed's ~140
-        // browse responses over a single HTTP/2 connection is measurably slower.
         reqwest::Client::builder()
             .http1_only()
             .pool_max_idle_per_host(32)
@@ -60,13 +47,6 @@ async fn post(endpoint: &str, mut body: Value) -> Result<Value> {
         .with_context(|| format!("innertube {} returned invalid JSON", endpoint))
 }
 
-// ---------------------------------------------------------------------------
-// Generic response walking
-// ---------------------------------------------------------------------------
-
-/// Recursively collect every object stored under `key` anywhere in the tree,
-/// in document order. Innertube nests renderers differently per surface, but
-/// the leaf renderer names are stable, so this stays robust across layouts.
 fn collect_key<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
     match v {
         Value::Object(map) => {
@@ -86,7 +66,6 @@ fn collect_key<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// First continuation token found in the tree, if any.
 fn find_continuation(v: &Value) -> Option<String> {
     let mut tokens = Vec::new();
     collect_key(v, "continuationCommand", &mut tokens);
@@ -97,7 +76,6 @@ fn find_continuation(v: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Text from either `{"simpleText": …}` or `{"runs": [{"text": …}, …]}`.
 fn text_of(v: &Value) -> Option<String> {
     if let Some(s) = v.get("simpleText").and_then(|s| s.as_str()) {
         return Some(s.to_string());
@@ -153,15 +131,8 @@ fn thumbnail_from_renderer(v: &Value) -> Option<String> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Field parsing
-// ---------------------------------------------------------------------------
-
-/// Parse "3 days ago" / "Streamed 2 weeks ago" / "Premiered 1 hour ago" into
-/// an approximate Unix timestamp, mirroring yt-dlp's `approximate_date`.
 pub fn parse_relative_time(text: &str, now: i64) -> Option<i64> {
     let mut words = text.split_whitespace().peekable();
-    // Skip prefixes like "Streamed"/"Premiered".
     let mut n: Option<i64> = None;
     let mut unit: Option<&str> = None;
     while let Some(w) = words.next() {
@@ -186,7 +157,6 @@ pub fn parse_relative_time(text: &str, now: i64) -> Option<i64> {
     Some(now - n * secs)
 }
 
-/// Parse "1,234,567 views" → 1234567. Returns None for "No views" etc.
 pub fn parse_view_count(text: &str) -> Option<u64> {
     let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -199,18 +169,11 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-/// Convert the app's double-URL-encoded `sp` filter ("EgIIAg%253D%253D") into
-/// the raw base64 `params` value Innertube expects ("EgIIAg==").
 pub fn decode_sp(sp: &str) -> String {
     sp.replace("%253D", "=").replace("%3D", "=")
 }
 
-// ---------------------------------------------------------------------------
-// Renderer → model conversion
-// ---------------------------------------------------------------------------
-
 fn channel_url_from(renderer: &Value) -> String {
-    // Prefer the canonical /channel/UC… URL from the byline browse endpoint.
     for key in ["ownerText", "longBylineText", "shortBylineText"] {
         if let Some(byline) = renderer.get(key) {
             let mut endpoints = Vec::new();
@@ -237,8 +200,6 @@ fn channel_name_from(renderer: &Value) -> String {
     String::new()
 }
 
-/// Detect whether a `videoRenderer` is actually a Short: it either navigates
-/// to a reel watch endpoint or carries the SHORTS time-status overlay.
 fn renderer_is_short(r: &Value) -> bool {
     let mut reels = Vec::new();
     collect_key(r, "reelWatchEndpoint", &mut reels);
@@ -257,8 +218,6 @@ fn renderer_is_short(r: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Convert a `videoRenderer` / `playlistVideoRenderer` / `gridVideoRenderer`
-/// object into a Video. Returns None when there is no videoId.
 fn video_from_renderer(r: &Value, now: i64) -> Option<Video> {
     let id = r.get("videoId")?.as_str()?.to_string();
     let title = r
@@ -302,7 +261,6 @@ fn video_from_renderer(r: &Value, now: i64) -> Option<Video> {
     })
 }
 
-/// Shorts tabs use `shortsLockupViewModel` instead of a videoRenderer.
 fn video_from_shorts_lockup(r: &Value, _now: i64) -> Option<Video> {
     let mut endpoints = Vec::new();
     collect_key(r, "reelWatchEndpoint", &mut endpoints);
@@ -334,9 +292,6 @@ fn video_from_shorts_lockup(r: &Value, _now: i64) -> Option<Video> {
     })
 }
 
-/// Channel tabs return `lockupViewModel` instead of a gridVideoRenderer.
-/// Playlist and channel lockups share the shape, so skip anything that is not
-/// a video or short.
 fn video_from_lockup(r: &Value, now: i64) -> Option<Video> {
     let content_type = r.get("contentType").and_then(|t| t.as_str()).unwrap_or("");
     let is_short = content_type == "LOCKUP_CONTENT_TYPE_SHORTS";
@@ -351,8 +306,6 @@ fn video_from_lockup(r: &Value, now: i64) -> Option<Video> {
         .unwrap_or("(no title)")
         .to_string();
 
-    // Metadata rows carry "672K views" and "1 day ago", plus a channel byline
-    // on surfaces that have one (channel tabs omit it).
     let mut parts = Vec::new();
     if let Some(rows) = meta.and_then(|m| m.get("metadata")) {
         collect_key(rows, "metadataParts", &mut parts);
@@ -372,7 +325,6 @@ fn video_from_lockup(r: &Value, now: i64) -> Option<Video> {
         let Some(content) = t.get("content").and_then(|c| c.as_str()) else {
             continue;
         };
-        // A byline part links to the channel; plain parts are views/age.
         if let Some(ep) = t
             .pointer("/commandRuns/0/onTap/innertubeCommand/browseEndpoint")
             .filter(|_| channel.is_empty())
@@ -390,15 +342,12 @@ fn video_from_lockup(r: &Value, now: i64) -> Option<Video> {
                 .unwrap_or_default();
         } else if view_count.is_none() && (content.contains("view") || content.contains("watching"))
         {
-            // Live entries report "1.2K watching" instead of a view count.
             view_count = parse_short_view_count(content);
         } else if timestamp.is_none() {
             timestamp = parse_relative_time(content, now);
         }
     }
 
-    // The duration lives in the thumbnail badge ("7:02"); live entries carry
-    // text like "LIVE" instead.
     let mut badges = Vec::new();
     if let Some(image) = r.get("contentImage") {
         collect_key(image, "thumbnailBadgeViewModel", &mut badges);
@@ -434,7 +383,6 @@ fn video_from_lockup(r: &Value, now: i64) -> Option<Video> {
     })
 }
 
-/// Parse short-form counts like "1.2M views" / "987K views" / "512 views".
 pub fn parse_short_view_count(text: &str) -> Option<u64> {
     let first = text.split_whitespace().next()?;
     let (num_part, mult) = match first.chars().last()? {
@@ -486,12 +434,6 @@ fn videos_from_response(resp: &Value, now: i64) -> Vec<Video> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Continuation loop
-// ---------------------------------------------------------------------------
-
-/// Run `browse`/`search` plus as many continuation pages as needed to reach
-/// `limit` items (max 5 extra pages as a safety stop).
 async fn paginate(endpoint: &str, first_body: Value, limit: usize) -> Result<Vec<Video>> {
     let now = now_unix();
     let mut resp = post(endpoint, first_body).await?;
@@ -515,10 +457,6 @@ async fn paginate(endpoint: &str, first_body: Value, limit: usize) -> Result<Vec
     Ok(videos)
 }
 
-// ---------------------------------------------------------------------------
-// Public fetchers
-// ---------------------------------------------------------------------------
-
 pub async fn search_videos(query: &str, sp: &str, limit: usize) -> Result<Vec<Video>> {
     let mut body = json!({ "query": query });
     let params = decode_sp(sp);
@@ -533,7 +471,6 @@ pub async fn search_videos(query: &str, sp: &str, limit: usize) -> Result<Vec<Vi
 }
 
 pub async fn search_channels(query: &str, limit: usize) -> Result<Vec<Channel>> {
-    // sp=EgIQAg== is the "Type: Channel" filter.
     let resp = post("search", json!({ "query": query, "params": "EgIQAg==" })).await?;
     let mut renderers = Vec::new();
     collect_key(&resp, "channelRenderer", &mut renderers);
@@ -564,9 +501,6 @@ pub async fn search_channels(query: &str, limit: usize) -> Result<Vec<Channel>> 
     Ok(channels)
 }
 
-/// Browse destination for the guide's "Live" entry. YouTube retired the
-/// `FEtrending` feed (HTTP 400 on every client now), so this is the closest
-/// surviving "what's happening" surface. It is Innertube-only.
 const LIVE_BROWSE_ID: &str = "UC4R8DWoMoI7CAwX8_LjQHig";
 
 pub async fn live_now(limit: usize) -> Result<Vec<Video>> {
@@ -577,8 +511,6 @@ pub async fn live_now(limit: usize) -> Result<Vec<Video>> {
     Ok(videos)
 }
 
-/// True when a `lockupViewModel`'s thumbnail carries the LIVE badge. The
-/// badge style is language-independent, unlike the "LIVE" text.
 fn lockup_is_live(r: &Value) -> bool {
     let mut badges = Vec::new();
     if let Some(image) = r.get("contentImage") {
@@ -594,8 +526,6 @@ fn lockup_is_live(r: &Value) -> bool {
     })
 }
 
-/// True when a `videoRenderer` is a live stream: either the LIVE badge or a
-/// "1,234 watching" viewer count, which YouTube only uses while live.
 fn renderer_is_live(r: &Value) -> bool {
     let mut badges = Vec::new();
     collect_key(r, "metadataBadgeRenderer", &mut badges);
@@ -614,7 +544,6 @@ fn renderer_is_live(r: &Value) -> bool {
         .is_some_and(|t| t.contains("watching"))
 }
 
-/// Keep only live entries from a browse response.
 fn live_from_response(resp: &Value, now: i64) -> Vec<Video> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -643,11 +572,6 @@ fn live_from_response(resp: &Value, now: i64) -> Vec<Video> {
     out
 }
 
-/// Live streams from one channel's Streams tab.
-///
-/// That tab mixes current and past streams, so only badge-marked live entries
-/// survive. The tab omits the byline; the caller knows the channel and fills
-/// it in.
 pub async fn channel_live(channel_url: &str, limit: usize) -> Result<Vec<Video>> {
     let browse_id = resolve_browse_id(channel_url).await?;
     let resp = post(
@@ -677,10 +601,6 @@ pub async fn playlist_videos(playlist_id: &str, limit: usize) -> Result<Vec<Vide
     Ok(videos)
 }
 
-// ---------------------------------------------------------------------------
-// Channel browseId resolution (disk-cached)
-// ---------------------------------------------------------------------------
-
 fn browse_id_cache_file() -> std::path::PathBuf {
     crate::config::youtube_cache_dir().join("browse_ids.json")
 }
@@ -702,7 +622,6 @@ fn save_browse_id_cache(map: &std::collections::HashMap<String, String>) {
     }
 }
 
-/// Extract the UC… browseId straight from a /channel/ URL, if present.
 pub fn browse_id_from_url(url: &str) -> Option<String> {
     let rest = url.split("/channel/").nth(1)?;
     let id: String = rest
@@ -712,8 +631,6 @@ pub fn browse_id_from_url(url: &str) -> Option<String> {
     id.starts_with("UC").then_some(id)
 }
 
-/// Resolve any channel URL (/channel/UC…, /@handle, /c/…, /user/…) to its
-/// UC… browseId, using the navigation/resolve_url endpoint with a disk cache.
 pub async fn resolve_browse_id(channel_url: &str) -> Result<String> {
     let url = channel_url.trim_end_matches('/');
     if let Some(id) = browse_id_from_url(url) {
@@ -738,10 +655,6 @@ pub async fn resolve_browse_id(channel_url: &str) -> Result<String> {
     Ok(id)
 }
 
-// ---------------------------------------------------------------------------
-// Channel tabs
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelTab {
     Videos,
@@ -758,7 +671,6 @@ impl ChannelTab {
         }
     }
 
-    /// Map a channel tab URL suffix to the tab, e.g. ".../videos".
     pub fn from_url(url: &str) -> Option<(String, ChannelTab)> {
         let url = url.trim_end_matches('/');
         for (suffix, tab) in [
@@ -789,8 +701,6 @@ pub async fn channel_tab_videos(
     if resp_videos.is_empty() {
         anyhow::bail!("innertube channel tab returned no videos");
     }
-    // Channel tab renderers omit the byline; fill in the channel URL so
-    // "browse channel" actions still work from feed entries.
     let mut videos = resp_videos;
     for v in &mut videos {
         if v.channel_url.is_empty() {
@@ -800,7 +710,6 @@ pub async fn channel_tab_videos(
     Ok(videos)
 }
 
-/// Channel display name + avatar URL via channel metadata (one request).
 pub async fn channel_meta(channel_url: &str) -> Result<(String, Option<String>)> {
     let browse_id = resolve_browse_id(channel_url).await?;
     let resp = post("browse", json!({ "browseId": browse_id })).await?;
@@ -822,11 +731,6 @@ pub async fn channel_meta(channel_url: &str) -> Result<(String, Option<String>)>
     Ok((name, avatar))
 }
 
-// ---------------------------------------------------------------------------
-// URL router for the generic fetch_playlist path
-// ---------------------------------------------------------------------------
-
-/// What an arbitrary "playlist-ish" URL actually points at.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UrlKind {
     ChannelTab(String, ChannelTab),
@@ -866,7 +770,6 @@ pub fn classify_url(url: &str) -> UrlKind {
     UrlKind::Unsupported
 }
 
-/// Reverse of `urlencoding_simple`: '+' → space, %XX → byte.
 fn percent_decode_plus(s: &str) -> String {
     let mut bytes = Vec::with_capacity(s.len());
     let mut iter = s.bytes();
@@ -898,8 +801,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ── parse_relative_time ─────────────────────────────────────────────
-
     #[test]
     fn relative_time_days() {
         assert_eq!(
@@ -930,8 +831,6 @@ mod tests {
         assert_eq!(parse_relative_time("", 10_000), None);
     }
 
-    // ── view counts ─────────────────────────────────────────────────────
-
     #[test]
     fn view_count_commas() {
         assert_eq!(parse_view_count("1,234,567 views"), Some(1_234_567));
@@ -952,16 +851,12 @@ mod tests {
         assert_eq!(parse_short_view_count("512 views"), Some(512));
     }
 
-    // ── decode_sp ───────────────────────────────────────────────────────
-
     #[test]
     fn decode_sp_double_encoded() {
         assert_eq!(decode_sp("EgIIAg%253D%253D"), "EgIIAg==");
         assert_eq!(decode_sp("CAI%253D"), "CAI=");
         assert_eq!(decode_sp(""), "");
     }
-
-    // ── text_of ─────────────────────────────────────────────────────────
 
     #[test]
     fn text_of_simple() {
@@ -973,8 +868,6 @@ mod tests {
         let v = json!({"runs": [{"text": "a"}, {"text": "b"}]});
         assert_eq!(text_of(&v).as_deref(), Some("ab"));
     }
-
-    // ── video_from_renderer ─────────────────────────────────────────────
 
     #[test]
     fn video_renderer_basic() {
@@ -997,8 +890,6 @@ mod tests {
         assert_eq!(v.timestamp, Some(86400 * 9));
         assert_eq!(v.thumbnail, "https://i.ytimg.com/vi/abc123/hq720.jpg");
     }
-
-    // ── best_thumbnail ───────────────────────────────────────────────────
 
     #[test]
     fn best_thumbnail_prefers_widescreen_over_4_3() {
@@ -1100,8 +991,6 @@ mod tests {
         assert!(video_from_shorts_lockup(&r, 0).unwrap().is_short);
     }
 
-    // ── browse_id_from_url ──────────────────────────────────────────────
-
     #[test]
     fn browse_id_direct() {
         assert_eq!(
@@ -1114,8 +1003,6 @@ mod tests {
     fn browse_id_handle_is_none() {
         assert_eq!(browse_id_from_url("https://www.youtube.com/@handle"), None);
     }
-
-    // ── classify_url ────────────────────────────────────────────────────
 
     #[test]
     fn classify_channel_tab() {
@@ -1154,14 +1041,10 @@ mod tests {
         );
     }
 
-    // ── percent_decode_plus ─────────────────────────────────────────────
-
     #[test]
     fn percent_decode_utf8() {
         assert_eq!(percent_decode_plus("caf%C3%A9+now"), "café now");
     }
-
-    // ── collect_key / find_continuation ─────────────────────────────────
 
     #[test]
     fn collect_nested() {
@@ -1176,8 +1059,6 @@ mod tests {
         let v = json!({"x": {"continuationCommand": {"token": "tok"}}});
         assert_eq!(find_continuation(&v).as_deref(), Some("tok"));
     }
-
-    // ── lockupViewModel (channel tabs) ───────────────────────────────────
 
     fn lockup(content_type: &str) -> Value {
         json!({
@@ -1241,8 +1122,6 @@ mod tests {
     fn lockup_playlist_skipped() {
         assert!(video_from_lockup(&lockup("LOCKUP_CONTENT_TYPE_PLAYLIST"), 1_000_000).is_none());
     }
-
-    // ── live detection ──────────────────────────────────────────────────
 
     fn live_lockup() -> Value {
         json!({

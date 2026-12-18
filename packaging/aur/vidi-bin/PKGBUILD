@@ -1,4 +1,3 @@
-# Maintainer: Fel <exwin00@proton.me>
 pkgname=vidi-bin
 pkgver=0.6.5
 pkgrel=1
@@ -6,10 +5,6 @@ pkgdesc="Terminal UI for YouTube, Twitch, Kick and PeerTube (prebuilt binary)"
 arch=('x86_64' 'aarch64')
 url="https://codeberg.org/Fel/Vidi"
 license=('MIT')
-# vidi pins YouTube player clients that need yt-dlp >= 2026.08.19. Not a hard
-# `depends` on purpose: yt-dlp-git/nightly declare an unversioned `Provides`,
-# which pacman will not match against a version constraint. vidi warns at
-# startup instead, and that covers non-pacman installs too.
 depends=('yt-dlp' 'mpv')
 optdepends=(
   'streamlink: Twitch and Kick live stream status and playback'

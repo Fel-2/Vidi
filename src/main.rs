@@ -28,10 +28,6 @@ use std::time::Duration;
 
 use app::App;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Entry point
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut deep_link_id: Option<String> = None;
@@ -74,11 +70,8 @@ async fn main() -> Result<()> {
 
     let cfg = config::load_config().unwrap_or_default();
 
-    // Warn about missing external tools before grabbing the terminal.
     check_dependencies(&cfg);
 
-    // Restore the terminal before printing a panic, otherwise the shell is
-    // left in raw mode with no echo and the panic message is unreadable.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -156,10 +149,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Dependency check
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn binary_exists(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -167,10 +156,6 @@ fn binary_exists(bin: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
 }
 
-/// Warn when yt-dlp predates the player clients vidi pins (see
-/// [`player::YTDLP_CLIENTS`]). Older builds ignore unknown clients and fall back
-/// to their own defaults, which is exactly the arrangement vidi stopped
-/// trusting — so say so rather than letting playback fail mysteriously.
 fn check_yt_dlp_version() {
     if !binary_exists("yt-dlp") {
         return;
@@ -202,11 +187,8 @@ fn check_yt_dlp_version() {
     );
 }
 
-/// Warn (to stderr) about missing external tools. Does not abort: the user may
-/// only use a subset of features, or have a custom player configured.
 fn check_dependencies(cfg: &config::Config) {
     use config::MenuPlatform;
-    // (binary, why it's needed)
     let mut checks: Vec<(&str, &str)> = vec![(
         "yt-dlp",
         "YouTube/Twitch/Kick/PeerTube metadata and playback",
@@ -214,7 +196,6 @@ fn check_dependencies(cfg: &config::Config) {
     if cfg.platform_enabled(MenuPlatform::Twitch) || cfg.platform_enabled(MenuPlatform::Kick) {
         checks.push(("streamlink", "Twitch/Kick live stream status and playback"));
     }
-    // Honour the configured player binaries instead of assuming mpv.
     let player = cfg
         .youtube
         .player
@@ -256,10 +237,6 @@ fn check_dependencies(cfg: &config::Config) {
     std::thread::sleep(Duration::from_secs(2));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Main event loop
-// ─────────────────────────────────────────────────────────────────────────────
-
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
@@ -272,18 +249,14 @@ async fn run_app(
     loop {
         if player::take_tui_suspended() {
             terminal.clear()?;
-            // The restored screen has no kitty image on it any more.
             app.kitty_displayed = None;
         }
 
-        // Time the draw so we can detect if it was unexpectedly slow.
         let draw_start = std::time::Instant::now();
         terminal.draw(|f| ui::render(f, app))?;
         let draw_slow = draw_start.elapsed() > Duration::from_millis(150);
-        preview::kitty_update_display(app); // overlay kitty image AFTER ratatui draws
+        preview::kitty_update_display(app);
 
-        // Drain async events first (non-blocking).
-        // Track whether loading just cleared so we can discard buffered keypresses.
         let was_loading = app.loading.is_some();
         while let Ok(ev) = app.rx.try_recv() {
             events::handle_app_event(app, ev);
@@ -294,8 +267,6 @@ async fn run_app(
             break;
         }
 
-        // Discard any keyboard input buffered while the UI was busy (loading overlay
-        // was shown, or the draw call itself was slow due to heavy rendering).
         if loading_just_cleared || draw_slow {
             while event::poll(Duration::ZERO)? {
                 let _ = event::read();

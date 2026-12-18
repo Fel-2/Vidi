@@ -1,5 +1,3 @@
-//! Menu screens: mode select (logo), YouTube/Twitch menus, generic action menu.
-
 use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
@@ -10,7 +8,6 @@ use ratatui::{
 
 use super::{BLUE, LAVENDER, MAUVE, PEACH, SUBTEXT, TEAL};
 
-// ── ASCII art logo (shared with the splash screen) ──────────────────────────
 use crate::anim::LOGO_ART as YV_ART;
 
 const YOUTUBE_MENU_DISPLAY: &[&str] = &[
@@ -54,8 +51,6 @@ const PEERTUBE_MENU_DISPLAY: &[&str] = &[
     "✏️  Edit Subs",
     "🌐  Change Instance",
 ];
-
-// ── Mode select ───────────────────────────────────────────────────────────────
 
 pub(super) fn render_mode_select(
     f: &mut Frame,
@@ -107,8 +102,6 @@ pub(super) fn render_mode_select(
     f.render_widget(para, area);
 }
 
-// ── YouTube menu ──────────────────────────────────────────────────────────────
-
 pub(super) fn render_youtube_menu(f: &mut Frame, area: Rect, selected: usize) {
     let items: Vec<ListItem> = YOUTUBE_MENU_DISPLAY
         .iter()
@@ -136,8 +129,6 @@ pub(super) fn render_youtube_menu(f: &mut Frame, area: Rect, selected: usize) {
     f.render_widget(List::new(items).block(block), area);
 }
 
-// ── Twitch menu ───────────────────────────────────────────────────────────────
-
 pub(super) fn render_twitch_menu(f: &mut Frame, area: Rect, selected: usize) {
     let items: Vec<ListItem> = TWITCH_MENU_DISPLAY
         .iter()
@@ -164,8 +155,6 @@ pub(super) fn render_twitch_menu(f: &mut Frame, area: Rect, selected: usize) {
 
     f.render_widget(List::new(items).block(block), area);
 }
-
-// ── Kick menu ─────────────────────────────────────────────────────────────────
 
 pub(super) fn render_kick_menu(f: &mut Frame, area: Rect, selected: usize) {
     let items: Vec<ListItem> = KICK_MENU_DISPLAY
@@ -196,8 +185,6 @@ pub(super) fn render_kick_menu(f: &mut Frame, area: Rect, selected: usize) {
     f.render_widget(List::new(items).block(block), area);
 }
 
-// ── PeerTube menu ─────────────────────────────────────────────────────────────
-
 pub(super) fn render_peertube_menu(f: &mut Frame, area: Rect, selected: usize) {
     let items: Vec<ListItem> = PEERTUBE_MENU_DISPLAY
         .iter()
@@ -224,8 +211,6 @@ pub(super) fn render_peertube_menu(f: &mut Frame, area: Rect, selected: usize) {
 
     f.render_widget(List::new(items).block(block), area);
 }
-
-// ── Generic action menu (string labels, configurable accent) ──────────────────
 
 pub(super) fn render_action_menu_string(
     f: &mut Frame,

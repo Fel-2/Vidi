@@ -1,5 +1,3 @@
-//! Twitch chat screen scrolling.
-
 use crate::app::{App, Screen};
 use crossterm::event::{self, KeyCode};
 

@@ -12,27 +12,21 @@ const IRC_PORT: u16 = 6667;
 const NICK: &str = "justinfan12345";
 const PASS: &str = "SCHMOOPIIE";
 
-/// Spawn a background task that connects to Twitch IRC and forwards chat
-/// messages through the given sender. Reconnects automatically until the
-/// receiver is dropped (i.e. the user leaves the chat screen).
 pub fn spawn_chat_task(channel: String, tx: mpsc::UnboundedSender<AppEvent>) {
     tokio::spawn(async move {
         let mut backoff = 1u64;
         loop {
             match run_chat(&channel, tx.clone()).await {
-                Ok(()) => {
-                    // Connection closed cleanly; try to reconnect after a beat.
-                }
+                Ok(()) => {}
                 Err(e) => {
                     if tx
                         .send(AppEvent::ChatError(format!("Chat: {}", e)))
                         .is_err()
                     {
-                        return; // receiver gone — stop.
+                        return;
                     }
                 }
             }
-            // Stop if nobody is listening anymore.
             if tx.is_closed() {
                 return;
             }
@@ -47,7 +41,6 @@ async fn run_chat(channel: &str, tx: mpsc::UnboundedSender<AppEvent>) -> Result<
     let stream = TcpStream::connect(&addr).await?;
     let (reader, mut writer) = stream.into_split();
 
-    // Request message tags so we get real colours and badges, then auth + join.
     writer
         .write_all(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\n")
         .await?;
@@ -81,7 +74,7 @@ async fn run_chat(channel: &str, tx: mpsc::UnboundedSender<AppEvent>) -> Result<
                 })
                 .is_err()
             {
-                return Ok(()); // receiver gone
+                return Ok(());
             }
         }
     }
@@ -96,14 +89,11 @@ struct IrcMsg {
     badges: String,
 }
 
-/// Parse an IRC line that may carry IRCv3 `@tags`, e.g.
-/// `@color=#FF0000;display-name=Foo;badges=moderator/1 :foo!foo@host PRIVMSG #ch :hi`
 fn parse_privmsg(line: &str) -> Option<IrcMsg> {
     if !line.contains("PRIVMSG") {
         return None;
     }
 
-    // Split optional tag block (leading '@...') from the IRC message proper.
     let (tags, rest) = if let Some(stripped) = line.strip_prefix('@') {
         match stripped.split_once(' ') {
             Some((t, r)) => (parse_tags(t), r),
@@ -118,7 +108,6 @@ fn parse_privmsg(line: &str) -> Option<IrcMsg> {
         return None;
     }
 
-    // Login from the ":nick!..." prefix.
     let login = parts[0]
         .trim_start_matches(':')
         .split('!')
@@ -130,7 +119,6 @@ fn parse_privmsg(line: &str) -> Option<IrcMsg> {
         return None;
     }
 
-    // Message text after the first ':' following the channel name.
     let text = parts[1]
         .split_once(':')
         .map(|x| x.1)
@@ -160,7 +148,6 @@ struct Tags {
     badges: String,
 }
 
-/// Parse the `key=value;key=value` IRC tag block into the fields we care about.
 fn parse_tags(raw: &str) -> Tags {
     let mut tags = Tags::default();
     for kv in raw.split(';') {
@@ -177,7 +164,6 @@ fn parse_tags(raw: &str) -> Tags {
     tags
 }
 
-/// `#RRGGBB` → (r, g, b). Returns None for empty/malformed values.
 fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     let h = s.strip_prefix('#')?;
     if h.len() != 6 {
@@ -189,7 +175,6 @@ fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
-/// Map the IRC `badges` tag (e.g. `broadcaster/1,subscriber/12`) to glyphs.
 fn badge_glyphs(raw: &str) -> String {
     let mut out = String::new();
     for badge in raw.split(',') {
@@ -207,25 +192,23 @@ fn badge_glyphs(raw: &str) -> String {
     out
 }
 
-/// Deterministic fallback colour for users who haven't set one. Picks from the
-/// set of Twitch default name colours based on a simple username hash.
 fn fallback_color(username: &str) -> (u8, u8, u8) {
     const PALETTE: &[(u8, u8, u8)] = &[
-        (255, 0, 0),     // Red
-        (0, 0, 255),     // Blue
-        (0, 128, 0),     // Green
-        (178, 34, 34),   // FireBrick
-        (255, 127, 80),  // Coral
-        (154, 205, 50),  // YellowGreen
-        (255, 69, 0),    // OrangeRed
-        (46, 139, 87),   // SeaGreen
-        (218, 165, 32),  // GoldenRod
-        (210, 105, 30),  // Chocolate
-        (95, 158, 160),  // CadetBlue
-        (30, 144, 255),  // DodgerBlue
-        (255, 105, 180), // HotPink
-        (138, 43, 226),  // BlueViolet
-        (0, 255, 127),   // SpringGreen
+        (255, 0, 0),
+        (0, 0, 255),
+        (0, 128, 0),
+        (178, 34, 34),
+        (255, 127, 80),
+        (154, 205, 50),
+        (255, 69, 0),
+        (46, 139, 87),
+        (218, 165, 32),
+        (210, 105, 30),
+        (95, 158, 160),
+        (30, 144, 255),
+        (255, 105, 180),
+        (138, 43, 226),
+        (0, 255, 127),
     ];
     let hash: usize = username.bytes().fold(0usize, |acc, b| {
         acc.wrapping_mul(31).wrapping_add(b as usize)

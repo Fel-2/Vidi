@@ -1,5 +1,3 @@
-//! Video action menu, quality picker, search input.
-
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -141,8 +139,6 @@ pub(super) fn render_quality_select(f: &mut Frame, area: Rect, qs: &QualitySelec
 
     f.render_widget(List::new(list_items).block(block), area);
 }
-
-// ── Search input ──────────────────────────────────────────────────────────────
 
 pub(super) fn render_search_input(f: &mut Frame, area: Rect, prompt: &str, input: &str) {
     let block = Block::default()

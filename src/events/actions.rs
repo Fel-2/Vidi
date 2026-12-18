@@ -1,6 +1,3 @@
-//! Action menus: video actions, quality select, channel actions, Twitch
-//! stream/VOD actions.
-
 use crate::app::{
     quality_options, App, AppEvent, ChannelActionsScreen, ChatScreen, KickStreamActionsScreen,
     KickVodActionsScreen, ListContext, QualitySelectScreen, Screen, SearchContext,
@@ -20,10 +17,6 @@ use crossterm::event::{self, KeyCode};
 
 use super::open_url_in_browser;
 
-/// One mpv attempt for `video`, returning its exit status and mpv's own log.
-///
-/// `--log-file` is what makes failure *classifiable*: it captures mpv's errors
-/// (including ytdl_hook's) without disturbing what the user sees on screen.
 async fn attempt_watch(
     app: &App,
     video: &Video,
@@ -32,6 +25,9 @@ async fn attempt_watch(
     resume: Option<f64>,
 ) -> Result<(std::process::ExitStatus, String)> {
     let log = player::log_path();
+    if let Some(parent) = log.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
     let mut args = player::mpv_watch_args(&video.url, &video.title, quality, clients);
     args.extend(player::mpv_sponsorblock_args(
         &app.config.youtube.sponsorblock,
@@ -47,30 +43,20 @@ async fn attempt_watch(
         tokio::spawn(crate::progress::track(socket, video.id.clone()));
     }
     let animated = app.config.youtube.playback_animation;
-    let status = player::launch_player_status(args, &video.title, animated).await;
+    let status =
+        player::launch_player_status_watched(args, &video.title, animated, Some(&log)).await;
     let log_text = tokio::fs::read_to_string(&log).await.unwrap_or_default();
     let _ = tokio::fs::remove_file(&log).await;
     Ok((status?, log_text))
 }
 
-/// Launch mpv for a single video with resume + IPC progress tracking and
-/// optional SponsorBlock chapter marking.
 async fn watch_video(app: &mut App, video: &Video, quality: &str) {
-    // Read the resume point once, up front: a failed attempt must not move it,
-    // and every retry should start where the user left off.
     let resume = if app.config.youtube.watch_progress && !video.id.is_empty() {
         crate::progress::resume_position(&video.id)
     } else {
         None
     };
 
-    // Even a pinned client can be refused. YouTube's CDN rejects individual
-    // URLs transiently (the README measures that at roughly 15% of launches),
-    // and it can gate an entire client without notice. yt-dlp recovers from
-    // neither on its own — it only advances its client chain when *extraction*
-    // fails, and in both cases extraction succeeds. So retry here: once as-is
-    // (fresh URLs, same quality), then on the fallback client, which may be
-    // lower quality but plays. Permanent refusals are never replayed.
     let primary = app.config.youtube.ytdlp_client.clone();
     let mut attempts = vec![primary.clone(), primary.clone()];
     if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
@@ -89,9 +75,6 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
         }
     }
 
-    // With the animation hiding mpv's terminal log, a launch that dies
-    // immediately would otherwise fail in silence. Surface the log's own
-    // error line (a clean quit has none, so this stays quiet).
     if let Some((false, log)) = &last_failure {
         if let Some(summary) = player::playback_error_summary(log) {
             app.set_error(format!("Playback failed: {summary}"));
@@ -104,9 +87,6 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
     app.watched_ids.insert(video.id.clone());
 }
 
-/// Watch a live Twitch stream through its ongoing-broadcast archive URL so
-/// mpv gets the full DVR playlist (rewinding). Falls back to streamlink
-/// when no archive exists.
 pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, detached: bool) {
     let client_id = app.config.twitch.client_id.clone();
     let archive = twitch::fetch_current_vod(&client_id, &stream.login)
@@ -150,11 +130,6 @@ pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, deta
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Kick playback
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Watch a live Kick stream through streamlink.
 pub(super) async fn watch_kick_stream(app: &mut App, stream: &KickStream, detached: bool) {
     let url = kick::kick_stream_url(&stream.slug);
     let quality = player::live_quality(&app.config.kick.quality);
@@ -173,7 +148,6 @@ pub(super) async fn watch_kick_stream(app: &mut App, stream: &KickStream, detach
     }
 }
 
-/// Watch a Kick VOD, resuming and tracking progress via mpv IPC like YouTube.
 pub(super) async fn watch_kick_vod(app: &mut App, vod: &KickVod) {
     let quality = player::live_quality(&app.config.kick.quality);
     let resolved = player::resolve_stream_url(&vod.url, &quality).await;
@@ -434,10 +408,6 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Channel actions (tab selection)
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) async fn handle_channel_actions(
     app: &mut App,
     key: event::KeyEvent,
@@ -549,8 +519,6 @@ pub(super) async fn handle_channel_actions(
     }
 }
 
-/// Drop an unsubscribed channel from the "Channels" list underneath the actions
-/// screen, so going back doesn't show a channel we no longer follow.
 fn drop_channel_from_parent_list(app: &mut App, channel_url: &str) {
     let target = channel_url.trim().trim_end_matches('/');
     let Some(Screen::List(ls)) = app
@@ -574,10 +542,6 @@ fn drop_channel_from_parent_list(app: &mut App, channel_url: &str) {
     }
     ls.scroll_offset = ls.scroll_offset.min(ls.selected);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Twitch stream actions
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) async fn handle_twitch_stream_actions(
     app: &mut App,
@@ -666,10 +630,6 @@ pub(super) async fn handle_twitch_stream_actions(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Twitch VOD actions
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) async fn handle_twitch_vod_actions(
     app: &mut App,
     key: event::KeyEvent,
@@ -695,7 +655,6 @@ pub(super) async fn handle_twitch_vod_actions(
                 "Watch VOD" => {
                     let quality = app.config.youtube.video_quality.clone();
                     let mut args = player::mpv_watch_args(&va.vod.url, &va.vod.title, &quality, "");
-                    // Resume + track playback position via mpv IPC, like YouTube.
                     if app.config.youtube.watch_progress && !va.vod.id.is_empty() {
                         let key = format!("twitchvod_{}", va.vod.id);
                         if let Some(start) = crate::progress::resume_position(&key) {
@@ -755,10 +714,6 @@ pub(super) async fn handle_twitch_vod_actions(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Kick stream actions
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) async fn handle_kick_stream_actions(
     app: &mut App,
     key: event::KeyEvent,
@@ -815,10 +770,6 @@ pub(super) async fn handle_kick_stream_actions(
         _ => {}
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Kick VOD actions
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) async fn handle_kick_vod_actions(
     app: &mut App,

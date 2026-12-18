@@ -1,5 +1,3 @@
-//! Generic list screen: navigation, filtering, Load More, item selection.
-
 use crate::app::{
     App, AppEvent, ChannelActionsScreen, KickStreamActionsScreen, KickVodActionsScreen,
     ListContext, ListScreen, Screen, SearchContext, SearchInputScreen, TwitchStreamActionsScreen,
@@ -9,8 +7,6 @@ use crate::models::{ChannelTabLoadMore, ItemData, ListItem, Platform, SubFeedLoa
 use crate::{config, kick, peertube, player, preview, twitch, youtube};
 use crossterm::event::{self, KeyCode};
 
-/// Build the VOD-type chooser (Archives/Highlights/…) for a channel login.
-/// Each row displays a friendly label but carries the GQL `BroadcastType`.
 pub(super) fn build_vod_type_list(login: &str) -> ListScreen {
     let items: Vec<ListItem> = twitch::VOD_TYPES
         .iter()
@@ -26,7 +22,6 @@ pub(super) fn build_vod_type_list(login: &str) -> ListScreen {
     )
 }
 
-/// Kick has a single VOD list, so this jumps straight to the fetch.
 pub(super) fn kick_vods_for(app: &mut App, slug: &str) {
     let tx = app.tx.clone();
     let cfg = app.config.kick.clone();
@@ -44,7 +39,6 @@ pub(super) fn kick_vods_for(app: &mut App, slug: &str) {
     });
 }
 
-/// Keep `selected` inside the viewport of `visible` rows.
 fn clamp_scroll(ls: &mut ListScreen, visible: usize) {
     let max_idx = ls.total_rows().saturating_sub(1);
     ls.selected = ls.selected.min(max_idx);
@@ -57,8 +51,6 @@ fn clamp_scroll(ls: &mut ListScreen, visible: usize) {
     ls.scroll_offset = ls.scroll_offset.min(max_offset);
 }
 
-/// Move the selection to the next row (`forward`) whose display text contains
-/// `ls.last_query`, wrapping around. Returns false when there is no match.
 fn jump_to_match(ls: &mut ListScreen, forward: bool) -> bool {
     if ls.last_query.is_empty() {
         return false;
@@ -87,7 +79,6 @@ fn jump_to_match(ls: &mut ListScreen, forward: bool) -> bool {
     false
 }
 
-/// Filter prompt editing: characters, word/line deletion, submit and cancel.
 fn handle_filter_input(app: &mut App, key: event::KeyEvent, mut ls: ListScreen) {
     let ctrl = key.modifiers.contains(event::KeyModifiers::CONTROL);
     match key.code {
@@ -231,7 +222,7 @@ pub(super) async fn handle_list(app: &mut App, key: event::KeyEvent, mut ls: Lis
                 } else if let Some(ref clm) = ls.channel_load_more.clone() {
                     execute_channel_load_more(app, &ls, clm);
                 }
-                return; // keep the current screen
+                return;
             }
 
             if filtered_len == 0 {
@@ -266,7 +257,6 @@ pub(super) async fn handle_list(app: &mut App, key: event::KeyEvent, mut ls: Lis
     }
 }
 
-/// Single-key actions on the selected row: play, download, yank URL, save.
 async fn item_shortcut(app: &mut App, code: KeyCode, item: ListItem) {
     let copy = |app: &mut App, url: &str| match crate::events::copy_to_clipboard(url) {
         Ok(()) => app.set_success(format!("Copied: {}", url)),
@@ -388,7 +378,6 @@ async fn item_shortcut(app: &mut App, code: KeyCode, item: ListItem) {
     }
 }
 
-/// Queue screen: two virtual command rows followed by the queued videos.
 pub(super) fn build_queue_screen(app: &App) -> ListScreen {
     let mut ls = App::make_video_list("Queue", app.queue.clone(), ListContext::Queue);
     let mut items = vec![
@@ -406,11 +395,9 @@ pub(super) fn build_queue_screen(app: &App) -> ListScreen {
     ls
 }
 
-/// Spawn the next subscription-feed fetch when the user presses "Load More".
 fn execute_load_more(app: &mut App, ls: &ListScreen, lm: &SubFeedLoadMore) {
     let subs = lm.subs.clone();
     let playlist_end = lm.next_playlist_end;
-    // Collect existing videos so we can merge on arrival.
     let existing: Vec<Video> = ls
         .items
         .iter()
@@ -431,7 +418,6 @@ fn execute_load_more(app: &mut App, ls: &ListScreen, lm: &SubFeedLoadMore) {
     let platform = lm.platform;
     let title = ls.title.clone();
 
-    // Determine the next Load More config (escalate: 30 → 100 → none).
     let next_lm = if playlist_end < 100 {
         Some(SubFeedLoadMore {
             subs: subs.clone(),
@@ -444,7 +430,7 @@ fn execute_load_more(app: &mut App, ls: &ListScreen, lm: &SubFeedLoadMore) {
             platform,
         })
     } else {
-        None // no further pages
+        None
     };
 
     tokio::spawn(async move {

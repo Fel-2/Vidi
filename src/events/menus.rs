@@ -1,5 +1,3 @@
-//! Top-level menu screens: mode select, YouTube, Twitch and PeerTube menus.
-
 use crate::app::{
     App, AppEvent, ListContext, ListScreen, Screen, SearchContext, SearchInputScreen,
 };
@@ -40,10 +38,6 @@ pub(super) async fn handle_mode_select(app: &mut App, key: event::KeyEvent, sele
         _ => {}
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// YouTube menu
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) async fn handle_youtube_menu(app: &mut App, key: event::KeyEvent, selected: usize) {
     match key.code {
@@ -123,8 +117,6 @@ async fn youtube_menu_action(app: &mut App, selected: usize) {
                 })
             };
 
-            // Show the cache instantly even when stale; a stale cache kicks
-            // off a background refresh that swaps the list in place.
             let cached = youtube::load_feed_cache_with_age();
             if let Some((items, _)) = cached.clone() {
                 let _ = app.tx.send(AppEvent::SubFeedResults {
@@ -234,9 +226,6 @@ async fn youtube_menu_action(app: &mut App, selected: usize) {
     }
 }
 
-/// Fetch the subscription feed in the background.
-/// `in_place` – swap the visible feed list instead of pushing a new screen.
-/// `silent_errors` – drop failures so a visible list isn't replaced by an error.
 pub(super) fn spawn_feed_fetch(
     tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
     subs: Vec<String>,
@@ -276,10 +265,6 @@ pub(super) fn spawn_feed_fetch(
         }
     });
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Twitch menu
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) async fn handle_twitch_menu(app: &mut App, key: event::KeyEvent, selected: usize) {
     match key.code {
@@ -391,10 +376,6 @@ async fn twitch_menu_action(app: &mut App, selected: usize) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Kick menu
-// ─────────────────────────────────────────────────────────────────────────────
-
 pub(super) async fn handle_kick_menu(app: &mut App, key: event::KeyEvent, selected: usize) {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
@@ -502,10 +483,6 @@ async fn kick_menu_action(app: &mut App, selected: usize) {
         _ => {}
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// PeerTube menu
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) fn open_peertube(app: &mut App) {
     if app.config.peertube.instance.trim().is_empty() {

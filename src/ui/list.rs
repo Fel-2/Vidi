@@ -1,5 +1,3 @@
-//! List screen: filter bar, item list, preview/metadata panel.
-
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},

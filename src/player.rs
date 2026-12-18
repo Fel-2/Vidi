@@ -10,40 +10,83 @@ use crossterm::{
     },
 };
 use std::io::stdout;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static TUI_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the TUI was suspended since the last call, clearing the flag.
-/// The restored alternate screen is empty, so the caller must repaint fully
-/// instead of letting ratatui diff against the pre-suspend frame.
 pub fn take_tui_suspended() -> bool {
     TUI_SUSPENDED.swap(false, Ordering::Relaxed)
 }
 
-/// Suspend TUI, run an external process, then restore TUI, returning its exit
-/// status so callers can react to a failed run (e.g. retry playback).
 pub async fn launch_external_status(args: &[&str]) -> Result<std::process::ExitStatus> {
+    launch_external_status_watched(args, None).await
+}
+
+async fn launch_external_status_watched(
+    args: &[&str],
+    watch_log: Option<&Path>,
+) -> Result<std::process::ExitStatus> {
     if args.is_empty() {
         anyhow::bail!("no command to run");
     }
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen)?;
 
-    let status = tokio::process::Command::new(args[0])
+    let status = match tokio::process::Command::new(args[0])
         .args(&args[1..])
-        .status()
-        .await;
+        .spawn()
+    {
+        Ok(mut child) => {
+            let status = if let Some(log) = watch_log {
+                let done = Arc::new(AtomicBool::new(false));
+                let watch = watch_startup_log(log.to_path_buf(), done);
+                tokio::pin!(watch);
+                let mut watching = true;
+                loop {
+                    tokio::select! {
+                        result = child.wait() => break result,
+                        failure = &mut watch, if watching => {
+                            watching = false;
+                            if failure {
+                                if let Some(pid) = child.id() {
+                                    if !signal_pid(pid, "-TERM") {
+                                        let _ = child.start_kill();
+                                    }
+                                }
+                                match tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    child.wait(),
+                                )
+                                .await
+                                {
+                                    Ok(result) => break result,
+                                    Err(_) => {
+                                        let _ = child.start_kill();
+                                        break child.wait().await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                child.wait().await
+            };
+            status.context("failed to run external process")
+        }
+        Err(e) => Err(e).context("failed to run external process"),
+    };
 
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     TUI_SUSPENDED.store(true, Ordering::Relaxed);
 
-    status.context("failed to run external process")
+    status
 }
 
-/// Suspend TUI, run an external process, then restore TUI.
 pub async fn launch_external(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
@@ -51,8 +94,6 @@ pub async fn launch_external(args: &[&str]) -> Result<()> {
     launch_external_status(args).await.map(|_| ())
 }
 
-/// A keypress during animated playback: either an mpv IPC command to send,
-/// or a request to stop playback entirely.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackCommand {
     Ipc(String),
@@ -63,9 +104,6 @@ fn ipc_json(command: serde_json::Value) -> String {
     serde_json::json!({ "command": command }).to_string()
 }
 
-/// Map a keypress in the now-playing screen to a playback command. This is
-/// the subset of mpv's own terminal bindings that matters at a glance;
-/// seeking further, chapters and so on still live in the player window.
 pub fn playback_command(key: &KeyEvent) -> Option<PlaybackCommand> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl && key.code == KeyCode::Char('c') {
@@ -92,16 +130,11 @@ pub fn playback_command(key: &KeyEvent) -> Option<PlaybackCommand> {
     }
 }
 
-/// True when `cmd` is mpv itself (so an IPC socket can be attached), as
-/// opposed to streamlink or a custom player wrapping one.
 pub fn is_mpv_command(cmd: &str) -> bool {
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
     base.eq_ignore_ascii_case("mpv") || base.eq_ignore_ascii_case("mpv.exe")
 }
 
-/// Make sure a direct mpv invocation carries an IPC socket, reusing one the
-/// caller already added (watch-progress tracking) when present. Returns the
-/// socket to talk to, or `None` for non-mpv players.
 pub fn ensure_mpv_ipc_arg(args: &mut Vec<String>) -> Option<std::path::PathBuf> {
     if args.is_empty() || !is_mpv_command(&args[0]) {
         return None;
@@ -137,12 +170,6 @@ const TEAL_RGB: (u8, u8, u8) = (148, 226, 213);
 const PEACH_RGB: (u8, u8, u8) = (250, 179, 135);
 const YELLOW_RGB: (u8, u8, u8) = (249, 226, 175);
 
-/// The now-playing animation as text lines for a `width`x`height` terminal:
-/// a centred player panel (status + volume, title, equalizer, times and
-/// progress) with the key hints underneath. `anim_ms` drives the equalizer
-/// (already frozen by the caller while paused); `wall_ms` drives the
-/// buffering spinner. Colours in the equalizer are a single static sweep
-/// across its width, so only the bar heights move between frames.
 pub fn now_playing_lines(
     title: &str,
     state: &crate::progress::PlaybackState,
@@ -165,8 +192,6 @@ pub fn now_playing_lines(
     let content_w = panel_w.saturating_sub(2 + 2 * pad).max(1);
     let left_pad = " ".repeat(w.saturating_sub(panel_w) / 2);
 
-    // One inner row, `content_w` visible cells wide: left segment, then a
-    // right-aligned segment (possibly empty).
     let row = |left: String, left_rgb: (u8, u8, u8), bold: bool, right: &str| -> String {
         let right_len = right.chars().count();
         let gap = content_w
@@ -261,7 +286,6 @@ pub fn now_playing_lines(
         }
     }
 
-    // Wrap the inner rows in the panel border.
     let border = |s: &str| paint_styled(s, OVERLAY_RGB, enabled, false);
     let mut panel: Vec<String> = Vec::new();
     if panel_w >= 2 {
@@ -320,10 +344,28 @@ pub fn now_playing_lines(
     lines
 }
 
-fn signal_group(child: &std::process::Child, signal: &str) {
+fn signal_pid(pid: u32, signal: &str) -> bool {
     #[cfg(unix)]
     {
-        let pid = child.id();
+        if pid > 0 {
+            return std::process::Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, signal);
+        false
+    }
+}
+
+fn signal_group_pid(pid: u32, signal: &str) {
+    #[cfg(unix)]
+    {
         if pid > 0 {
             let _ = std::process::Command::new("kill")
                 .args([signal, &format!("-{pid}")])
@@ -332,13 +374,19 @@ fn signal_group(child: &std::process::Child, signal: &str) {
     }
     #[cfg(not(unix))]
     {
+        let _ = (pid, signal);
+    }
+}
+
+fn signal_group(child: &std::process::Child, signal: &str) {
+    #[cfg(unix)]
+    signal_group_pid(child.id(), signal);
+    #[cfg(not(unix))]
+    {
         let _ = (child, signal);
     }
 }
 
-/// Draw the now-playing animation (and relay keys to mpv over IPC) until the
-/// player exits. The TUI stays in its alternate screen underneath; the
-/// caller sets `TUI_SUSPENDED` so the main loop repaints from scratch.
 async fn run_now_playing(
     child: &mut std::process::Child,
     title: &str,
@@ -353,10 +401,6 @@ async fn run_now_playing(
     let mut quit_at: Option<Instant> = None;
     let mut term_sent = false;
     let mut kill_sent = false;
-    // Previously drawn lines, for diffing: repainting the whole screen ten
-    // times a second flickers badly, so only lines that changed are
-    // rewritten (each positioned explicitly — in raw mode a bare `\n` does
-    // not return the carriage, which staircases the frame diagonally).
     let mut prev_lines: Vec<String> = Vec::new();
     let mut prev_size = (0u16, 0u16);
 
@@ -366,7 +410,6 @@ async fn run_now_playing(
             return Ok(status);
         }
 
-        // `q` asked politely (IPC quit) and nothing happened: escalate.
         if let Some(q) = quit_at {
             let elapsed = q.elapsed();
             if elapsed > Duration::from_secs(2) && !term_sent {
@@ -445,26 +488,26 @@ async fn run_now_playing(
     }
 }
 
-/// Run a media player, returning its exit status.
-///
-/// With `animated`, the TUI is not suspended for the player's raw log: the
-/// player runs quietly in its own process group (stdin/stdout/stderr to
-/// null — mpv errors still land in its `--log-file` where one is passed)
-/// while [`run_now_playing`] draws the animation and forwards keys to mpv
-/// over IPC. Without it, the historic behaviour: suspend the TUI and let
-/// the player own the terminal. Editors and the updater keep using
-/// [`launch_external_status`] either way.
 pub async fn launch_player_status(
+    args: Vec<String>,
+    title: &str,
+    animated: bool,
+) -> Result<std::process::ExitStatus> {
+    launch_player_status_watched(args, title, animated, None).await
+}
+
+pub async fn launch_player_status_watched(
     mut args: Vec<String>,
     title: &str,
     animated: bool,
+    watch_log: Option<&Path>,
 ) -> Result<std::process::ExitStatus> {
     if args.is_empty() {
         anyhow::bail!("no command to run");
     }
     if !animated {
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        return launch_external_status(&refs).await;
+        return launch_external_status_watched(&refs, watch_log).await;
     }
 
     let socket = ensure_mpv_ipc_arg(&mut args);
@@ -486,25 +529,137 @@ pub async fn launch_player_status(
         }
     };
 
+    let watch_done = watch_log.map(|log| {
+        let done = Arc::new(AtomicBool::new(false));
+        let task_done = done.clone();
+        let log = log.to_path_buf();
+        let pid = child.id();
+        tokio::spawn(async move {
+            if watch_startup_log(log, task_done).await {
+                signal_group_pid(pid, "-TERM");
+            }
+        });
+        done
+    });
+
     let ipc = socket.map(crate::progress::spawn_ipc_session);
     let _ = execute!(stdout(), Hide);
     let result = run_now_playing(&mut child, title, ipc).await;
+    if let Some(done) = watch_done {
+        done.store(true, Ordering::Relaxed);
+    }
     let _ = execute!(stdout(), Show);
     TUI_SUSPENDED.store(true, Ordering::Relaxed);
     result
 }
 
-/// Run a media player and discard its exit status (see
-/// [`launch_player_status`]).
 pub async fn launch_player(args: Vec<String>, title: &str, animated: bool) -> Result<()> {
     launch_player_status(args, title, animated)
         .await
         .map(|_| ())
 }
 
-/// The most useful line from a player's log for a status-bar error: the last
-/// line that mentions an error or a failed open. `None` when the log tells
-/// us nothing (a clean quit, or an empty file).
+const STARTUP_WATCH_LIMIT: Duration = Duration::from_secs(20);
+
+const MAX_STARTUP_LOG_LINE: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupLogEvent {
+    Healthy,
+    RetryableFailure,
+}
+
+#[derive(Debug, Default)]
+pub struct StartupLogScan {
+    audio_track_selected: bool,
+}
+
+impl StartupLogScan {
+    pub fn feed(&mut self, line: &str) -> Option<StartupLogEvent> {
+        if line.len() > MAX_STARTUP_LOG_LINE {
+            return None;
+        }
+        if line.contains("][cplayer] ● Audio") {
+            self.audio_track_selected = true;
+        }
+        if line.contains("][cplayer] AO: ")
+            || (line.contains("][cplayer] playback restart complete")
+                && line.contains("audio=ready"))
+        {
+            return Some(StartupLogEvent::Healthy);
+        }
+        let failed_open = line.contains("][e][stream] Failed to open ")
+            || line.contains("EDL: Could not open source file");
+        if failed_open && line.contains("googlevideo.com") {
+            return Some(StartupLogEvent::RetryableFailure);
+        }
+        if self.audio_track_selected
+            && line.contains("][cplayer] playback restart complete")
+            && line.contains("audio=eof")
+            && line.contains("video=")
+        {
+            return Some(StartupLogEvent::RetryableFailure);
+        }
+        None
+    }
+}
+
+async fn watch_startup_log(path: PathBuf, done: Arc<AtomicBool>) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    let deadline = tokio::time::Instant::now() + STARTUP_WATCH_LIMIT;
+    let mut file = loop {
+        if done.load(Ordering::Relaxed) {
+            return false;
+        }
+        match tokio::fs::File::open(&path).await {
+            Ok(file) => break file,
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    let mut scan = StartupLogScan::default();
+    let mut line: Vec<u8> = Vec::new();
+    let mut discarding = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        if done.load(Ordering::Relaxed) {
+            return false;
+        }
+        let read = match tokio::time::timeout_at(deadline, file.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return false,
+        };
+        if read == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        for &byte in &buf[..read] {
+            if byte == b'\n' {
+                if !discarding {
+                    if let Some(event) = scan.feed(&String::from_utf8_lossy(&line)) {
+                        return event == StartupLogEvent::RetryableFailure;
+                    }
+                }
+                line.clear();
+                discarding = false;
+            } else if !discarding {
+                if line.len() >= MAX_STARTUP_LOG_LINE {
+                    line.clear();
+                    discarding = true;
+                } else {
+                    line.push(byte);
+                }
+            }
+        }
+    }
+}
+
 pub fn playback_error_summary(log: &str) -> Option<String> {
     for line in log.lines().rev() {
         let trimmed = line.trim();
@@ -522,9 +677,6 @@ pub fn playback_error_summary(log: &str) -> Option<String> {
     None
 }
 
-/// Spawn an external process in the background (no TUI suspend). Standard
-/// output/error go to null so a detached player's log lines cannot scribble
-/// over the TUI that stays on screen (e.g. Twitch Watch + Chat).
 pub fn spawn_detached(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
@@ -538,8 +690,6 @@ pub fn spawn_detached(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Run an external process in the background and wait for it to finish.
-/// Does NOT touch the terminal — safe to call from `tokio::spawn`.
 pub async fn run_background(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
@@ -558,9 +708,6 @@ pub async fn run_background(args: &[&str]) -> Result<()> {
 
 const PREFER_NON_HLS: &str = "[protocol!*=m3u8]";
 
-/// Build an mpv `--ytdl-format` value for the requested quality.
-/// "best" (or empty) selects the highest available; otherwise `quality` is
-/// treated as a max height in pixels (e.g. "1080").
 pub fn ytdl_format(quality: &str) -> String {
     let q = quality.trim();
     if q.is_empty() || q.eq_ignore_ascii_case("best") {
@@ -573,8 +720,6 @@ pub fn ytdl_format(quality: &str) -> String {
     }
 }
 
-/// Maps a streamlink-style Twitch quality ("best", "1080p60", "720p") to a
-/// max-height value understood by `ytdl_format`.
 pub fn twitch_quality_to_height(quality: &str) -> String {
     let digits: String = quality.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -584,7 +729,6 @@ pub fn twitch_quality_to_height(quality: &str) -> String {
     }
 }
 
-/// Default a live quality to "best" when unset.
 pub fn live_quality(quality: &str) -> String {
     let q = quality.trim();
     if q.is_empty() {
@@ -594,39 +738,14 @@ pub fn live_quality(quality: &str) -> String {
     }
 }
 
-/// Drops ffmpeg's warnings (HLS keepalive retries, unimplemented H.264 SEI),
-/// which bury the terminal mpv shares with vidi. Errors still print.
 const QUIET_FFMPEG: &str = "--msg-level=ffmpeg=error";
 
-/// YouTube player clients vidi asks yt-dlp to use, using the upstream
-/// `youtube:player_client` extractor argument.
-///
-/// yt-dlp's own choice of clients is not vidi's to rely on. Upstream changes
-/// the defaults without notice, and a bad default breaks playback for every
-/// vidi user at once. The `tv_samsung` client added in 2026-10 served
-/// DRM-blocked / 403 formats for most videos, and yt-dlp only advances its
-/// client chain when *extraction* fails — extraction succeeded, so playback
-/// died with nothing to recover it. Pinning the client here keeps vidi's
-/// behaviour ours regardless of what upstream decides next.
-///
-/// `visionos` leads because it is the only client that needs neither a PO
-/// token nor a JS runtime; `web` is the backstop (its format 18 is exempt from
-/// PO tokens, so it still plays without one).
 pub const YTDLP_CLIENTS: &str = "visionos,web";
 
-/// Last-resort clients for the playback retry, when the pinned chain's formats
-/// are all refused. Lower quality, but plays when a whole client is gated.
 pub const YTDLP_CLIENTS_FALLBACK: &str = "web";
 
-/// First yt-dlp release that knows the `visionos` client (PR #17184, landed
-/// 2026-07-09; the first release after it is 2026.08.19), i.e. the oldest build
-/// that can honour vidi's pin. Older builds skip clients they don't recognise
-/// and silently use their own defaults instead.
 pub const MIN_YTDLP_VERSION: (u32, u32, u32) = (2026, 8, 19);
 
-/// Parse a yt-dlp version like `2026.08.19` or `2026.08.19.r34.g8973412` into a
-/// comparable tuple. Returns `None` for anything that isn't date-versioned, so
-/// an unusual build is never mistaken for an old one.
 pub fn parse_ytdlp_version(raw: &str) -> Option<(u32, u32, u32)> {
     let mut parts = raw.trim().split('.');
     let mut fields = [0u32; 3];
@@ -636,8 +755,6 @@ pub fn parse_ytdlp_version(raw: &str) -> Option<(u32, u32, u32)> {
     Some((fields[0], fields[1], fields[2]))
 }
 
-/// `--extractor-args youtube:player_client=…` for yt-dlp invocations.
-/// Empty for non-YouTube URLs, or when `clients` is blank.
 pub fn ytdlp_client_args(clients: &str, url: &str) -> Vec<String> {
     let clients = clients.trim();
     if clients.is_empty() || !is_youtube_url(url) {
@@ -649,7 +766,6 @@ pub fn ytdlp_client_args(clients: &str, url: &str) -> Vec<String> {
     ]
 }
 
-/// The same pin for mpv, which runs its own yt-dlp through ytdl_hook.
 pub fn mpv_client_args(clients: &str, url: &str) -> Vec<String> {
     let clients = clients.trim();
     if clients.is_empty() || !is_youtube_url(url) {
@@ -660,8 +776,6 @@ pub fn mpv_client_args(clients: &str, url: &str) -> Vec<String> {
     )]
 }
 
-/// Build mpv arguments for watching a video. `clients` is the YouTube player
-/// client chain to pin (see [`YTDLP_CLIENTS`]); it is ignored for other sites.
 pub fn mpv_watch_args(url: &str, title: &str, quality: &str, clients: &str) -> Vec<String> {
     let mut args = vec!["mpv".to_string(), url.to_string()];
     if !title.is_empty() {
@@ -674,7 +788,6 @@ pub fn mpv_watch_args(url: &str, title: &str, quality: &str, clients: &str) -> V
     args
 }
 
-/// Resolve a stream URL for `url` with `yt-dlp`, without downloading.
 pub async fn resolve_stream_url(url: &str, quality: &str) -> Result<String> {
     let selector = ytdl_format(quality);
     let output = tokio::time::timeout(
@@ -703,7 +816,6 @@ pub async fn resolve_stream_url(url: &str, quality: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Build mpv arguments to play several URLs back to back (the queue).
 pub fn mpv_queue_args(urls: &[String], quality: &str, clients: &str) -> Vec<String> {
     let mut args = vec![
         "mpv".to_string(),
@@ -717,7 +829,6 @@ pub fn mpv_queue_args(urls: &[String], quality: &str, clients: &str) -> Vec<Stri
     args
 }
 
-/// Fresh path for mpv's `--log-file`, used to classify playback failures.
 pub fn log_path() -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -760,10 +871,7 @@ pub fn prune_stale_mpv_files(dir: &std::path::Path) -> usize {
     removed
 }
 
-/// Refusals that will not go away by trying again. Per the README: do not
-/// hammer a bot check, and do not retry permanent refusals.
 const PERMANENT_FAILURES: &[&str] = &[
-    // Matches both the ASCII and the typographic apostrophe yt-dlp uses.
     "Sign in to confirm you",
     "not a bot",
     "Video unavailable",
@@ -776,9 +884,6 @@ const PERMANENT_FAILURES: &[&str] = &[
     "Unsupported URL",
 ];
 
-/// Symptoms of the shared-media failures worth one more attempt: YouTube's CDN
-/// refuses individual URLs transiently, and a gated player client refuses all
-/// of them at once. Both need a fresh extraction to recover.
 const RETRYABLE_FAILURES: &[&str] = &[
     "Failed to open",
     "Could not open source file",
@@ -789,13 +894,10 @@ const RETRYABLE_FAILURES: &[&str] = &[
     "HTTP error 5",
 ];
 
-/// True when the failure is permanent, so replaying it is pointless.
 pub fn failure_is_permanent(log: &str) -> bool {
     PERMANENT_FAILURES.iter().any(|needle| log.contains(needle))
 }
 
-/// Whether mpv's log describes a failure worth retrying. Anything not
-/// recognised as a transient media failure is left alone.
 pub fn should_retry_playback(log: &str) -> bool {
     if log.is_empty() || failure_is_permanent(log) {
         return false;
@@ -808,8 +910,6 @@ pub fn is_youtube_url(url: &str) -> bool {
     u.contains("youtube.com") || u.contains("youtu.be")
 }
 
-/// mpv arguments that make yt-dlp mark SponsorBlock segments as chapters
-/// (visible and skippable in mpv's OSC). Empty categories → no args.
 pub fn mpv_sponsorblock_args(categories: &str, url: &str) -> Vec<String> {
     let cats = categories.trim();
     if cats.is_empty() || !is_youtube_url(url) {
@@ -821,8 +921,6 @@ pub fn mpv_sponsorblock_args(categories: &str, url: &str) -> Vec<String> {
     )]
 }
 
-/// yt-dlp arguments that cut SponsorBlock segments out of downloads.
-/// Empty categories → no args.
 pub fn ytdlp_sponsorblock_args(categories: &str, url: &str) -> Vec<String> {
     let cats = categories.trim();
     if cats.is_empty() || !is_youtube_url(url) {
@@ -831,7 +929,6 @@ pub fn ytdlp_sponsorblock_args(categories: &str, url: &str) -> Vec<String> {
     vec!["--sponsorblock-remove".to_string(), cats.to_string()]
 }
 
-/// Build streamlink arguments.
 pub fn streamlink_args(url: &str, quality: &str, player: &str) -> Vec<String> {
     vec![
         "streamlink".to_string(),
@@ -842,7 +939,6 @@ pub fn streamlink_args(url: &str, quality: &str, player: &str) -> Vec<String> {
     ]
 }
 
-/// Build yt-dlp download arguments for video.
 pub fn ytdlp_download_args(
     url: &str,
     download_dir: &std::path::Path,
@@ -863,7 +959,6 @@ pub fn ytdlp_download_args(
     args
 }
 
-/// Build yt-dlp download arguments for audio only.
 pub fn ytdlp_download_audio_args(
     url: &str,
     download_dir: &std::path::Path,
@@ -897,7 +992,6 @@ mod tests {
     #[test]
     fn mpv_args_uses_script_opts_append() {
         let args = mpv_watch_args("https://youtu.be/abc", "Test Title", "1080", YTDLP_CLIENTS);
-        // Must use --script-opts-append, NOT --script-opts (comma-in-title bug)
         let opts_arg = args.iter().find(|a| a.contains("script-opts")).unwrap();
         assert!(opts_arg.starts_with("--script-opts-append="));
     }
@@ -968,11 +1062,9 @@ mod tests {
             .iter()
             .find(|a| a.contains("player_client"))
             .expect("youtube playback must pin the client");
-        // Append, so a user's own raw options are not clobbered.
         assert!(pinned.starts_with("--ytdl-raw-options-append="));
         assert!(pinned.ends_with(&format!("player_client={YTDLP_CLIENTS}")));
 
-        // Other platforms must not be sent a YouTube extractor argument.
         let twitch = mpv_watch_args("https://twitch.tv/x", "T", "1080", YTDLP_CLIENTS);
         assert!(!twitch.iter().any(|a| a.contains("player_client")));
     }
@@ -1003,7 +1095,6 @@ mod tests {
 
     #[test]
     fn bot_check_is_not_retried() {
-        // Typographic apostrophe, as yt-dlp actually emits it.
         let log = "[ytdl_hook] ERROR: [youtube] x: Sign in to confirm you\u{2019}re \
                    not a bot. Use --cookies-from-browser\nFailed to open https://rr1\
                    ---sn-x.googlevideo.com/videoplayback?itag=251\nNo video or audio \
@@ -1040,16 +1131,104 @@ mod tests {
 
     #[test]
     fn unrecognised_or_empty_failures_are_left_alone() {
-        // Nothing to go on, and anything we cannot name is not our business to
-        // replay — a retry loop is worse than a single clear failure.
         assert!(!should_retry_playback(""));
         assert!(!should_retry_playback("mpv: some unrelated complaint"));
     }
 
     #[test]
+    fn startup_scan_recognizes_healthy_audio() {
+        let mut scan = StartupLogScan::default();
+        let ao = "[   2.937][i][cplayer] AO: [pipewire] 48000Hz stereo 2ch floatp";
+        assert_eq!(scan.feed(ao), Some(StartupLogEvent::Healthy));
+
+        let mut scan = StartupLogScan::default();
+        let ready = "[   2.992][v][cplayer] playback restart complete @ 0.000000, audio=ready, video=playing";
+        assert_eq!(scan.feed(ready), Some(StartupLogEvent::Healthy));
+    }
+
+    #[test]
+    fn startup_scan_detects_audio_stream_refusal() {
+        let mut scan = StartupLogScan::default();
+        let line = "[   3.320][e][stream] Failed to open https://rr1---sn-x.googlevideo.com/\
+                    videoplayback?itag=251&mime=audio%2Fwebm";
+        assert_eq!(scan.feed(line), Some(StartupLogEvent::RetryableFailure));
+
+        let mut scan = StartupLogScan::default();
+        let edl =
+            "EDL: Could not open source file 'https://rr2---sn-x.googlevideo.com/videoplayback'";
+        assert_eq!(scan.feed(edl), Some(StartupLogEvent::RetryableFailure));
+    }
+
+    #[test]
+    fn startup_scan_ignores_metadata_and_non_media_failures() {
+        let mut scan = StartupLogScan::default();
+        let json = format!(
+            "[   2.700][v][cplayer] Set property: user-data/mpv/ytdl/json-subprocess-result={}{}",
+            "[e][stream] Failed to open https://x.googlevideo.com/videoplayback ".repeat(400),
+            "https://x.googlevideo.com/"
+        );
+        assert!(json.len() > MAX_STARTUP_LOG_LINE);
+        assert_eq!(scan.feed(&json), None);
+
+        let sub =
+            "[   3.000][e][stream] Failed to open https://www.youtube.com/api/timedtext?lang=en";
+        assert_eq!(scan.feed(sub), None);
+    }
+
+    #[test]
+    fn startup_scan_detects_audio_eof_only_after_audio_track_selected() {
+        let restart = "[  12.173][v][cplayer] playback restart complete @ 2.266667, \
+                       audio=eof, video=playing";
+
+        let mut scan = StartupLogScan::default();
+        assert_eq!(scan.feed(restart), None);
+
+        let mut scan = StartupLogScan::default();
+        let track = "[   2.924][i][cplayer] ● Audio  --aid=1  '251-20 - audio only \
+                     (English (US) original (default), medium)' (opus 48000 Hz 109 kbps) [default]";
+        assert_eq!(scan.feed(track), None);
+        assert_eq!(scan.feed(restart), Some(StartupLogEvent::RetryableFailure));
+    }
+
+    #[tokio::test]
+    async fn watch_startup_log_spots_failure_written_to_growing_file() {
+        use std::io::Write;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vidi-startup-watch-{}-{nanos}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[   0.001][v][cplayer] starting\n").unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = tokio::spawn(watch_startup_log(path.clone(), done.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(
+                file,
+                "[   3.320][e][stream] Failed to open https://rr1---sn-x.googlevideo.com/\
+                 videoplayback?itag=251"
+            )
+            .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn parses_dated_ytdlp_versions() {
         assert_eq!(parse_ytdlp_version("2026.08.19"), Some((2026, 8, 19)));
-        // The version vidi last saw on an Arch `yt-dlp-git` build.
         assert_eq!(
             parse_ytdlp_version("2026.08.19.r34.g8973412\n"),
             Some((2026, 8, 19))
@@ -1062,7 +1241,6 @@ mod tests {
 
     #[test]
     fn unversioned_builds_are_not_treated_as_old() {
-        // An odd version string must not produce a spurious upgrade warning.
         assert_eq!(parse_ytdlp_version(""), None);
         assert_eq!(parse_ytdlp_version("nightly"), None);
         assert_eq!(parse_ytdlp_version("2026"), None);
@@ -1071,7 +1249,6 @@ mod tests {
 
     #[test]
     fn version_floor_matches_the_client_pin() {
-        // The floor exists only so the pinned clients are understood.
         assert_eq!(parse_ytdlp_version("2026.07.04"), Some((2026, 7, 4)));
         assert!(parse_ytdlp_version("2026.07.04").unwrap() < MIN_YTDLP_VERSION);
         assert!(parse_ytdlp_version("2026.08.19").unwrap() >= MIN_YTDLP_VERSION);
@@ -1126,7 +1303,6 @@ mod tests {
         assert!(args.contains(&"-x".to_string()));
         assert!(args.contains(&"bestaudio".to_string()));
         assert!(args.contains(&"mp3".to_string()));
-        // The client pin is appended, so find the template by its content.
         let output_arg = args
             .iter()
             .find(|a| a.contains("audio/individual"))
@@ -1203,7 +1379,6 @@ mod tests {
             ipc_of(&playback_command(&key(KeyCode::Left)).unwrap()),
             serde_json::json!({"command": ["seek", -10, "relative"]})
         );
-        // Ctrl+arrow seeks a minute.
         assert_eq!(
             ipc_of(
                 &playback_command(&KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL)).unwrap()
@@ -1235,7 +1410,6 @@ mod tests {
         let mut args = vec!["mpv".to_string(), "https://youtu.be/x".to_string()];
         let socket = ensure_mpv_ipc_arg(&mut args).unwrap();
         assert!(args.iter().any(|a| a.contains("--input-ipc-server=")));
-        // A second call reuses the socket it added.
         let again = ensure_mpv_ipc_arg(&mut args).unwrap();
         assert_eq!(socket, again);
         assert_eq!(
@@ -1245,7 +1419,6 @@ mod tests {
             1
         );
 
-        // An existing socket (watch-progress) is honoured as-is.
         let mut args = vec![
             "mpv".to_string(),
             "--input-ipc-server=/tmp/existing.sock".to_string(),
@@ -1255,7 +1428,6 @@ mod tests {
             Some(Path::new("/tmp/existing.sock").to_path_buf())
         );
 
-        // streamlink launches get nothing injected.
         let mut args = vec!["streamlink".to_string()];
         assert_eq!(ensure_mpv_ipc_arg(&mut args), None);
         assert_eq!(args.len(), 1);
@@ -1281,7 +1453,6 @@ mod tests {
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '\x1b' {
-                // Skip until the final (alphabetic) byte of the sequence.
                 for c2 in chars.by_ref() {
                     if c2.is_ascii_alphabetic() {
                         break;
@@ -1318,7 +1489,6 @@ mod tests {
         assert!(text.contains("vol 80"), "{text}");
         assert!(text.contains("space pause"), "{text}");
         assert!(text.contains("q stop"), "{text}");
-        // No line is wider than the terminal.
         for line in &lines {
             let visible = strip_ansi(line);
             assert!(visible.chars().count() <= 100, "line too wide: {visible:?}");
@@ -1333,7 +1503,6 @@ mod tests {
             .join("\n");
         assert!(text.contains("PAUSED"), "{text}");
 
-        // Without IPC (streamlink) the footer says to focus the player window.
         state.connected = false;
         state.position = None;
         let lines = now_playing_lines("Live", &state, false, 0, 0, 80, 24);

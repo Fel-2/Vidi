@@ -258,8 +258,11 @@ two. You do not need to press anything.
 
 This is a transient rejection by YouTube's media CDN, not a problem with vidi,
 yt-dlp or your setup. Because `bestvideo+bestaudio` streams the video and audio
-tracks from two separate URLs, one of them being refused is enough to abort
-playback. The refused URL is still valid: requesting it again seconds later
+tracks from two separate URLs, either one being refused is enough to spoil the
+attempt. A video-stream refusal makes mpv exit, but an audio-only refusal
+leaves mpv happily playing video with no sound — so vidi also watches mpv's
+startup log and stops a silent attempt as soon as the audio stream fails to
+open. The refused URL is still valid: requesting it again seconds later
 succeeds. Measured on a sample of 60 launches, roughly 15% failed this way, in
 bursts.
 

@@ -1,29 +1,16 @@
-//! Watch-progress tracking via the mpv JSON IPC socket.
-//!
-//! When a video is played, mpv is started with `--input-ipc-server` and a
-//! background task polls `time-pos`/`duration` every couple of seconds,
-//! persisting the position to disk. The next "Watch" of the same video
-//! resumes from the stored position with `--start`. Videos watched past 90%
-//! are considered finished and their entry is removed.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressEntry {
-    /// Playback position in seconds.
     pub position: f64,
-    /// Total duration in seconds (0 when unknown).
     pub duration: f64,
-    /// Unix timestamp of the last update.
     pub updated_at: u64,
 }
 
 const FINISHED_FRACTION: f64 = 0.90;
-/// Don't bother resuming inside the first 30 seconds.
 const MIN_RESUME_SECS: f64 = 30.0;
-/// Keep at most this many progress entries (oldest dropped first).
 const MAX_ENTRIES: usize = 500;
 
 pub fn progress_file() -> PathBuf {
@@ -54,8 +41,6 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-/// Record the current position for a video; removes the entry once the
-/// position passes the finished threshold.
 pub fn update_entry(video_id: &str, position: f64, duration: f64) {
     let mut map = load_progress();
     let finished = duration > 0.0 && position / duration >= FINISHED_FRACTION;
@@ -82,7 +67,6 @@ pub fn update_entry(video_id: &str, position: f64, duration: f64) {
     save_progress(&map);
 }
 
-/// Position (seconds) to resume `video_id` from, if it is worth resuming.
 pub fn resume_position(video_id: &str) -> Option<f64> {
     let map = load_progress();
     let entry = map.get(video_id)?;
@@ -95,7 +79,6 @@ pub fn resume_position(video_id: &str) -> Option<f64> {
     Some(entry.position)
 }
 
-/// Fresh, unique IPC socket path for one mpv invocation.
 pub fn socket_path() -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -104,22 +87,17 @@ pub fn socket_path() -> PathBuf {
     crate::config::youtube_cache_dir().join(format!("mpv-{}-{}.sock", std::process::id(), nanos))
 }
 
-/// mpv arguments enabling the IPC server on `socket`.
 pub fn mpv_ipc_args(socket: &std::path::Path) -> Vec<String> {
     vec![format!("--input-ipc-server={}", socket.display())]
 }
 
-/// Live playback state polled from mpv over IPC, shared with whoever is
-/// drawing the now-playing animation.
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackState {
     pub position: Option<f64>,
     pub duration: Option<f64>,
     pub paused: bool,
     pub volume: Option<f64>,
-    /// The IPC socket connected at least once.
     pub connected: bool,
-    /// The polling task has ended (mpv gone, or never appeared).
     pub finished: bool,
 }
 
@@ -128,8 +106,6 @@ const REQ_DURATION: i64 = 202;
 const REQ_PAUSE: i64 = 203;
 const REQ_VOLUME: i64 = 204;
 
-/// Fold one IPC reply line into `state`. Unrelated lines (events, replies
-/// to commands sent by the caller) are ignored.
 pub fn apply_ipc_reply(state: &mut PlaybackState, json: &serde_json::Value) {
     let Some(data) = json.get("data") else { return };
     match json.get("request_id").and_then(|i| i.as_i64()) {
@@ -154,10 +130,6 @@ fn poll_request() -> String {
     )
 }
 
-/// Spawn a background mpv IPC session on `socket`: polls position/duration/
-/// pause/volume into a shared [`PlaybackState`] and writes any command lines
-/// sent on the returned channel (one JSON object per line, newline added
-/// here). The task ends by itself when mpv exits or never appears.
 #[cfg(unix)]
 pub fn spawn_ipc_session(
     socket: PathBuf,
@@ -173,8 +145,6 @@ pub fn spawn_ipc_session(
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let task_state = state.clone();
     tokio::spawn(async move {
-        // mpv creates the socket shortly after startup. Commands sent
-        // before the connection lands buffer in the channel meanwhile.
         let mut stream = None;
         for _ in 0..30 {
             match UnixStream::connect(&socket).await {
@@ -211,9 +181,6 @@ pub fn spawn_ipc_session(
                 break;
             }
 
-            // Read replies (interleaved with events) for a short window.
-            // A command arriving mid-window is written straight away, so
-            // `q` in the animation does not wait for the next poll.
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
             loop {
                 tokio::select! {
@@ -227,8 +194,8 @@ pub fn spawn_ipc_session(
                                     apply_ipc_reply(&mut st, &json);
                                 }
                             }
-                            Ok(Ok(None)) | Ok(Err(_)) => break 'outer, // socket closed
-                            Err(_) => break, // poll window over
+                            Ok(Ok(None)) | Ok(Err(_)) => break 'outer,
+                            Err(_) => break,
                         }
                     }
                     cmd = cmd_rx.recv() => {
@@ -240,7 +207,6 @@ pub fn spawn_ipc_session(
                                 }
                             }
                             None => {
-                                // Sender dropped; keep polling state.
                                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                                 break;
                             }
@@ -277,7 +243,6 @@ pub fn spawn_ipc_session(
     (state, tx)
 }
 
-/// Poll the mpv IPC socket until mpv exits, persisting progress as we go.
 #[cfg(unix)]
 pub async fn track(socket: PathBuf, video_id: String) {
     let (state, _cmd_tx) = spawn_ipc_session(socket);
@@ -303,21 +268,17 @@ pub async fn track(_socket: PathBuf, _video_id: String) {}
 mod tests {
     use super::*;
 
-    // Single test: the progress file is shared on disk and parallel tests
-    // doing load-modify-write cycles would race each other.
     #[test]
     fn progress_file_roundtrip() {
         let id = format!("test-{}", std::process::id());
         update_entry(&id, 120.0, 600.0);
         assert_eq!(resume_position(&id), Some(120.0));
-        // Finished → entry removed.
         update_entry(&id, 590.0, 600.0);
         assert_eq!(resume_position(&id), None);
 
-        // Early positions are not worth resuming.
         update_entry(&id, 10.0, 600.0);
         assert_eq!(resume_position(&id), None);
-        update_entry(&id, 595.0, 600.0); // cleanup
+        update_entry(&id, 595.0, 600.0);
     }
 
     #[test]
@@ -338,7 +299,6 @@ mod tests {
         assert!(st.paused);
         assert_eq!(st.volume, Some(80.0));
 
-        // Events and unknown request ids leave the state alone.
         apply_ipc_reply(
             &mut st,
             &serde_json::json!({"event": "property-change", "data": 1}),

@@ -1,5 +1,3 @@
-//! Release update check against the GitHub releases API.
-
 const RELEASES_API: &str = "https://api.github.com/repos/Fel-2/Vidi/releases/latest";
 const INSTALL_URL: &str = "https://raw.githubusercontent.com/Fel-2/Vidi/main/install.sh";
 const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -8,8 +6,6 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Tag of the latest release when it is newer than the running binary.
-/// Returns `None` on any failure: an update check must never interrupt startup.
 pub async fn newer_release() -> Option<String> {
     if !check_due() {
         return None;
@@ -29,8 +25,6 @@ pub async fn newer_release() -> Option<String> {
     is_newer(tag, current_version()).then(|| tag.to_string())
 }
 
-/// Compare a release tag ("v0.2.1") with a crate version ("0.2.0") field by
-/// field. Non-numeric suffixes are ignored, so "v0.3.0-rc1" reads as 0.3.0.
 pub fn is_newer(tag: &str, current: &str) -> bool {
     fn fields(s: &str) -> Vec<u64> {
         s.trim_start_matches('v')
@@ -55,9 +49,6 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     false
 }
 
-/// Shell command that reruns the published installer into the directory the
-/// running binary lives in. `None` when that directory is not writable, which
-/// means vidi came from a package manager and should be updated with it.
 pub fn install_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;

@@ -1,10 +1,6 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-// ---------------------------------------------------------------------------
-// YouTube config
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct YoutubeConfig {
     pub player: String,
@@ -18,21 +14,12 @@ pub struct YoutubeConfig {
     pub search_history: bool,
     pub download_directory: PathBuf,
     pub pretty_print: bool,
-    /// Track playback position via mpv IPC and resume on next watch.
     pub watch_progress: bool,
-    /// SponsorBlock categories for mpv/yt-dlp ("" disables; e.g. "sponsor,selfpromo").
     pub sponsorblock: String,
-    /// YouTube player clients vidi pins for yt-dlp, comma-separated.
-    /// See [`crate::player::YTDLP_CLIENTS`]; empty means "pin nothing".
     pub ytdlp_client: String,
-    /// Show YouTube Shorts in lists and channel tabs (hidden by default).
     pub show_shorts: bool,
-    /// Check for a newer release on launch and offer to install it.
     pub check_updates: bool,
-    /// Show the animated splash screen on launch (any key skips it).
     pub splash_screen: bool,
-    /// Show a now-playing animation in the terminal while media plays,
-    /// instead of the player's raw log output.
     pub playback_animation: bool,
 }
 
@@ -62,12 +49,6 @@ impl Default for YoutubeConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Twitch config
-// ---------------------------------------------------------------------------
-
-/// Default Twitch GQL client-id (the public Twitch web client-id). The old
-/// Android app client-id is no longer accepted by gql.twitch.tv.
 pub const DEFAULT_TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
 #[derive(Debug, Clone)]
@@ -91,11 +72,6 @@ impl Default for TwitchConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Kick config
-// ---------------------------------------------------------------------------
-
-/// Browser User-Agent; Kick rejects requests without one.
 const DEFAULT_KICK_UA: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 
@@ -120,10 +96,6 @@ impl Default for KickConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PeerTube config
-// ---------------------------------------------------------------------------
-
 pub const DEFAULT_PEERTUBE_INSTANCE: &str = "https://makertube.net";
 pub const SEPIASEARCH_URL: &str = "https://sepiasearch.org";
 
@@ -142,17 +114,6 @@ impl Default for PeertubeConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified config
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Keybindings
-// ---------------------------------------------------------------------------
-
-/// Optional single-character key overrides. When a field is `Some(c)`, pressing
-/// that character is treated as the corresponding navigation action. Defaults
-/// (arrow keys, vim h/j/k/l, Enter, Esc, q) always remain active.
 #[derive(Debug, Clone, Default)]
 pub struct Keybindings {
     pub up: Option<char>,
@@ -171,7 +132,6 @@ pub struct Config {
     pub kick: KickConfig,
     pub peertube: PeertubeConfig,
     pub keys: Keybindings,
-    /// Platforms shown on the start screen, in menu order.
     pub platforms: Vec<MenuPlatform>,
 }
 
@@ -188,11 +148,6 @@ impl Default for Config {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Platform selection
-// ---------------------------------------------------------------------------
-
-/// A platform that can be shown or hidden on the start screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuPlatform {
     Youtube,
@@ -202,7 +157,6 @@ pub enum MenuPlatform {
 }
 
 impl MenuPlatform {
-    /// Every platform, in menu order. This is the default set.
     pub const ALL: [MenuPlatform; 4] = [
         MenuPlatform::Youtube,
         MenuPlatform::Twitch,
@@ -228,7 +182,6 @@ impl MenuPlatform {
         }
     }
 
-    /// Comma-separated list of every valid `PLATFORMS` value, for config docs.
     pub fn all_keys() -> String {
         MenuPlatform::ALL
             .iter()
@@ -248,10 +201,6 @@ impl MenuPlatform {
     }
 }
 
-/// Parse a `PLATFORMS` value into the enabled set, preserving menu order.
-///
-/// An empty or entirely unrecognised value means "all platforms", so a typo
-/// never leaves the user with an unreachable app.
 pub fn parse_platforms(value: &str) -> Vec<MenuPlatform> {
     let wanted: Vec<MenuPlatform> = value
         .split(',')
@@ -271,10 +220,6 @@ impl Config {
         self.platforms.contains(&p)
     }
 }
-
-// ---------------------------------------------------------------------------
-// File paths helpers
-// ---------------------------------------------------------------------------
 
 pub fn youtube_config_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| {
@@ -367,10 +312,6 @@ pub fn peertube_feed_cache_file() -> PathBuf {
     youtube_cache_dir().join("peertube_feed_cache.json")
 }
 
-// ---------------------------------------------------------------------------
-// Loaders
-// ---------------------------------------------------------------------------
-
 fn parse_kv(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
@@ -444,8 +385,6 @@ pub fn load_youtube_config() -> Result<YoutubeConfig> {
         };
     }
     if let Some(v) = parse_kv(&content, "YTDLP_CLIENT") {
-        // Blank falls back to the built-in pin, so a commented-out or empty key
-        // keeps following vidi's own default rather than freezing today's value.
         let v = v.trim();
         if !v.is_empty() {
             cfg.ytdlp_client = v.to_string();
@@ -475,7 +414,6 @@ pub fn load_twitch_config() -> Result<TwitchConfig> {
     }
     let content = std::fs::read_to_string(&path)?;
 
-    // Twitch config supports both KEY="VALUE" (shell) and KEY: VALUE formats.
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.is_empty() {
@@ -585,7 +523,6 @@ pub fn save_peertube_instance(instance: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read a single-char keybinding override from vidi.conf content.
 fn parse_key(content: &str, key: &str) -> Option<char> {
     parse_kv(content, key).and_then(|v| v.trim().chars().next())
 }
@@ -617,7 +554,6 @@ pub fn load_config() -> Result<Config> {
     })
 }
 
-/// Read `PLATFORMS` from vidi.conf. Absent or unparseable → all platforms.
 fn load_platforms() -> Vec<MenuPlatform> {
     let Ok(content) = std::fs::read_to_string(youtube_config_file()) else {
         return MenuPlatform::ALL.to_vec();
@@ -744,8 +680,6 @@ pub fn write_default_kick_config() -> Result<()> {
 mod tests {
     use super::*;
 
-    // ── parse_kv ────────────────────────────────────────────────────────
-
     #[test]
     fn parse_kv_basic() {
         assert_eq!(parse_kv("PLAYER: mpv", "PLAYER"), Some("mpv".to_string()));
@@ -772,7 +706,6 @@ mod tests {
 
     #[test]
     fn parse_kv_no_colon_separator() {
-        // parse_kv requires colon, not equals
         assert_eq!(parse_kv("PLAYER=mpv", "PLAYER"), None);
     }
 
@@ -782,8 +715,6 @@ mod tests {
         assert_eq!(parse_kv(content, "VIDEO_QUALITY"), Some("720".to_string()));
         assert_eq!(parse_kv(content, "EDITOR"), Some("vim".to_string()));
     }
-
-    // ── shellexpand_tilde ───────────────────────────────────────────────
 
     #[test]
     fn shellexpand_no_tilde() {
@@ -796,8 +727,6 @@ mod tests {
         assert!(!result.starts_with('~'));
         assert!(result.ends_with("/Downloads"));
     }
-
-    // ── Config defaults ─────────────────────────────────────────────────
 
     #[test]
     fn youtube_config_defaults() {
@@ -827,8 +756,6 @@ mod tests {
         assert!(cfg.user_agent.contains("Mozilla"));
     }
 
-    // ── Platform selection ──────────────────────────────────────────────
-
     #[test]
     fn platforms_default_to_all_four() {
         assert_eq!(parse_platforms(""), MenuPlatform::ALL.to_vec());
@@ -837,7 +764,6 @@ mod tests {
 
     #[test]
     fn platforms_parse_subset_in_menu_order() {
-        // Requested out of order; result must follow menu order.
         assert_eq!(
             parse_platforms("kick,youtube"),
             vec![MenuPlatform::Youtube, MenuPlatform::Kick]
@@ -854,7 +780,6 @@ mod tests {
 
     #[test]
     fn platforms_unknown_value_falls_back_to_all() {
-        // A typo must never leave the user with an unreachable app.
         assert_eq!(parse_platforms("nonsense"), MenuPlatform::ALL.to_vec());
         assert_eq!(
             parse_platforms("youtube,nonsense"),

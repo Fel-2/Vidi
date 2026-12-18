@@ -1,5 +1,3 @@
-//! Rendering: one submodule per screen group, shared palette and helpers here.
-
 mod actions;
 mod chat_screen;
 mod list;
@@ -17,7 +15,6 @@ use crate::anim;
 use crate::app::{App, MessageKind, Screen, SPLASH_DURATION_MS};
 use crate::models::ItemData;
 
-// ── Catppuccin Mocha palette ─────────────────────────────────────────────────
 pub(crate) const MAUVE: Color = Color::Rgb(203, 166, 247);
 pub(crate) const LAVENDER: Color = Color::Rgb(180, 190, 254);
 pub(crate) const BLUE: Color = Color::Rgb(137, 180, 250);
@@ -30,8 +27,6 @@ pub(crate) const TEXT: Color = Color::Rgb(205, 214, 244);
 pub(crate) const SUBTEXT: Color = Color::Rgb(147, 153, 178);
 pub(crate) const OVERLAY: Color = Color::Rgb(108, 112, 134);
 pub(crate) const SURFACE: Color = Color::Rgb(49, 50, 68);
-
-// ── Public constants (values must not change) ─────────────────────────────────
 
 pub const YOUTUBE_MENU_ITEMS: &[&str] = &[
     "Live Now",
@@ -101,8 +96,6 @@ pub(crate) const CHANNEL_TABS_DISPLAY: &[&str] = &[
     "🔍  Search",
 ];
 
-// ── Public helpers ────────────────────────────────────────────────────────────
-
 pub fn channel_action_items(subscribed: bool, show_shorts: bool) -> Vec<String> {
     let mut items: Vec<String> = CHANNEL_TABS
         .iter()
@@ -157,7 +150,6 @@ pub fn twitch_vod_action_items() -> Vec<String> {
     ]
 }
 
-/// Kick has no chat in vidi, so its stream menu omits the chat entries.
 pub fn kick_stream_action_items(followed: bool) -> Vec<String> {
     vec![
         "Watch Stream".to_string(),
@@ -179,8 +171,6 @@ pub fn kick_vod_action_items() -> Vec<String> {
         "Back".to_string(),
     ]
 }
-
-// ── Entry point ───────────────────────────────────────────────────────────────
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let size = f.area();
@@ -211,8 +201,6 @@ pub fn render(f: &mut Frame, app: &mut App) {
         render_help(f, size, &app.config.keys);
     }
 }
-
-// ── Help overlay ──────────────────────────────────────────────────────────────
 
 fn render_help(f: &mut Frame, area: Rect, keys: &crate::config::Keybindings) {
     let override_of = |c: Option<char>| c.map(|c| format!(" / {}", c)).unwrap_or_default();
@@ -286,8 +274,6 @@ fn render_help(f: &mut Frame, area: Rect, keys: &crate::config::Keybindings) {
     f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
-// ── Title bar ─────────────────────────────────────────────────────────────────
-
 fn render_titlebar(f: &mut Frame, app: &App, area: Rect) {
     let screen = app.current_screen();
     let (emoji, name) = screen_emoji_and_title(screen);
@@ -333,8 +319,6 @@ fn screen_emoji_and_title(screen: &Screen) -> (&'static str, &'static str) {
     }
 }
 
-// ── Content router ────────────────────────────────────────────────────────────
-
 fn render_content(f: &mut Frame, app: &mut App, area: Rect) {
     let screen = app.current_screen().clone();
     match screen {
@@ -376,7 +360,6 @@ fn render_content(f: &mut Frame, app: &mut App, area: Rect) {
             );
         }
         Screen::ChannelActions(ref ca) => {
-            // Keep in lockstep with channel_action_items (same Shorts gate).
             let mut labels: Vec<String> = CHANNEL_TABS_DISPLAY
                 .iter()
                 .filter(|l| app.config.youtube.show_shorts || !l.ends_with("Shorts"))
@@ -460,9 +443,7 @@ fn render_content(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-// ── Splash screen ─────────────────────────────────────────────────────────────
-
-#[allow(clippy::manual_is_multiple_of)] // `% 2` stays readable across toolchains
+#[allow(clippy::manual_is_multiple_of)]
 fn render_splash(f: &mut Frame, area: Rect, elapsed_ms: u64) {
     use ratatui::layout::Alignment;
 
@@ -473,7 +454,6 @@ fn render_splash(f: &mut Frame, area: Rect, elapsed_ms: u64) {
     let heights = anim::equalizer_heights(elapsed_ms, bars, eq_rows);
 
     let mut lines: Vec<Line> = Vec::new();
-    // Logo, one gradient-swept span per glyph.
     for (row, art_line) in anim::LOGO_ART.iter().enumerate() {
         let spans: Vec<Span> = art_line
             .chars()
@@ -495,7 +475,6 @@ fn render_splash(f: &mut Frame, area: Rect, elapsed_ms: u64) {
         Style::default().fg(SUBTEXT),
     )));
     lines.push(Line::from(""));
-    // Equalizer columns under the logo.
     for row in (0..eq_rows).rev() {
         let spans: Vec<Span> = heights
             .iter()
@@ -536,8 +515,6 @@ fn render_splash(f: &mut Frame, area: Rect, elapsed_ms: u64) {
     f.render_widget(para, area);
 }
 
-// ── Loading overlay ───────────────────────────────────────────────────────────
-
 fn render_loading(f: &mut Frame, area: Rect, msg: &str) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -570,8 +547,6 @@ fn render_loading(f: &mut Frame, area: Rect, msg: &str) {
     let para = Paragraph::new(Span::styled(text, Style::default().fg(PEACH))).block(block);
     f.render_widget(para, popup_area);
 }
-
-// ── Status bar ────────────────────────────────────────────────────────────────
 
 fn render_statusbar(f: &mut Frame, app: &App, area: Rect) {
     let (msg_text, msg_style) = if let Some((ref msg, ref kind)) = app.message {
@@ -625,8 +600,6 @@ fn keybind_hints(screen: &Screen) -> String {
         Screen::TwitchChat(_) => "↑↓ scroll   ⎋/q exit".to_string(),
     }
 }
-
-// ── Utilities ─────────────────────────────────────────────────────────────────
 
 pub(crate) fn item_style_for_data(data: &ItemData) -> Style {
     match data {

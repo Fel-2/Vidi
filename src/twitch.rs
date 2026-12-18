@@ -6,11 +6,6 @@ use crate::models::{TwitchGame, TwitchStream, TwitchVod};
 
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
 
-// ---------------------------------------------------------------------------
-// GQL helper
-// ---------------------------------------------------------------------------
-
-/// POST a raw GraphQL operation to the Twitch GQL endpoint.
 async fn gql(client_id: &str, body: Value) -> Result<Value> {
     let client = reqwest::Client::new();
     let resp: Value = client
@@ -30,8 +25,6 @@ async fn gql(client_id: &str, body: Value) -> Result<Value> {
     Ok(resp)
 }
 
-/// Build a `TwitchStream` from a node that has `viewersCount`, optional
-/// `createdAt`, `game.displayName` and a broadcaster login/title.
 fn stream_from_node(login: String, title: String, stream: &Value) -> TwitchStream {
     let is_live = !stream.is_null();
     let viewers = stream
@@ -57,10 +50,6 @@ fn stream_from_node(login: String, title: String, stream: &Value) -> TwitchStrea
         uptime,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Search (web GQL schema)
-// ---------------------------------------------------------------------------
 
 pub async fn search_twitch(query: &str, client_id: &str) -> Result<Vec<TwitchStream>> {
     let payload = serde_json::json!({
@@ -96,13 +85,6 @@ pub async fn search_twitch(query: &str, client_id: &str) -> Result<Vec<TwitchStr
     Ok(streams)
 }
 
-// ---------------------------------------------------------------------------
-// Subscriptions — one batched GQL call (with streamlink fallback)
-// ---------------------------------------------------------------------------
-
-/// Live status for every followed channel. Tries a single batched GQL
-/// `users(logins:[...])` request first (fast, with viewer counts and uptime);
-/// falls back to per-channel `streamlink` if GQL is unavailable.
 pub async fn fetch_subscriptions(client_id: &str) -> Result<Vec<TwitchStream>> {
     let subs = load_twitch_subs();
     if subs.is_empty() {
@@ -114,7 +96,6 @@ pub async fn fetch_subscriptions(client_id: &str) -> Result<Vec<TwitchStream>> {
         _ => streamlink_parallel(subs).await,
     };
 
-    // Sort: LIVE first, then by viewer count desc, then alphabetical.
     results.sort_by(|a, b| {
         b.is_live
             .cmp(&a.is_live)
@@ -159,10 +140,6 @@ async fn check_subs_gql(logins: &[String], client_id: &str) -> Result<Vec<Twitch
     Ok(streams)
 }
 
-// ---------------------------------------------------------------------------
-// Top streams & categories (the Twitch directory)
-// ---------------------------------------------------------------------------
-
 pub async fn fetch_top_streams(client_id: &str, first: u32) -> Result<Vec<TwitchStream>> {
     let payload = serde_json::json!({
         "query": "query Top($n: Int!) { streams(first: $n) { edges { node { viewersCount createdAt game { displayName } broadcaster { login broadcastSettings { title } } } } } }",
@@ -187,7 +164,6 @@ pub async fn fetch_game_streams(
     Ok(streams_from_edges(resp.pointer("/data/game/streams/edges")))
 }
 
-/// Parse a `streams { edges { node { ... broadcaster { ... } } } }` array.
 fn streams_from_edges(edges: Option<&Value>) -> Vec<TwitchStream> {
     edges
         .and_then(|v| v.as_array())
@@ -253,10 +229,6 @@ pub async fn fetch_top_games(client_id: &str, first: u32) -> Result<Vec<TwitchGa
     Ok(games)
 }
 
-// ---------------------------------------------------------------------------
-// Check single stream via streamlink (fallback path)
-// ---------------------------------------------------------------------------
-
 pub async fn check_streamlink_status(user: &str) -> TwitchStream {
     let output = tokio::process::Command::new("streamlink")
         .args([&format!("twitch.tv/{}", user), "--json"])
@@ -285,7 +257,7 @@ pub async fn check_streamlink_status(user: &str) -> TwitchStream {
                 login: user.to_string(),
                 title,
                 game,
-                viewers: 0, // streamlink doesn't provide viewer count
+                viewers: 0,
                 is_live,
                 uptime: String::new(),
             }
@@ -313,11 +285,6 @@ async fn streamlink_parallel(subs: Vec<String>) -> Vec<TwitchStream> {
     results
 }
 
-// ---------------------------------------------------------------------------
-// VODs
-// ---------------------------------------------------------------------------
-
-/// Id of the VOD backing the channel's ongoing broadcast, if any.
 pub async fn fetch_current_vod(client_id: &str, login: &str) -> Result<Option<String>> {
     let payload = serde_json::json!({
         "query": "query($l:String!){user(login:$l){stream{archiveVideo{id}}}}",
@@ -330,7 +297,6 @@ pub async fn fetch_current_vod(client_id: &str, login: &str) -> Result<Option<St
         .map(|s| s.to_string()))
 }
 
-/// Twitch VOD categories, mapping to the GQL `BroadcastType` enum.
 pub const VOD_TYPES: &[(&str, &str)] = &[
     ("Past Broadcasts", "ARCHIVE"),
     ("Highlights", "HIGHLIGHT"),
@@ -338,9 +304,6 @@ pub const VOD_TYPES: &[(&str, &str)] = &[
     ("Past Premieres", "PAST_PREMIERE"),
 ];
 
-/// Fetch a channel's VODs. Tries the fast GQL `videos` query first (titles,
-/// durations, view counts, thumbnails), falling back to `yt-dlp` if it fails.
-/// `vod_type` is a GQL `BroadcastType` (e.g. `ARCHIVE`, `HIGHLIGHT`, `UPLOAD`).
 pub async fn fetch_vods(client_id: &str, user: &str, vod_type: &str) -> Result<Vec<TwitchVod>> {
     match fetch_vods_gql(client_id, user, vod_type).await {
         Ok(vods) if !vods.is_empty() => Ok(vods),
@@ -489,7 +452,6 @@ async fn fetch_vods_ytdlp(user: &str) -> Result<Vec<TwitchVod>> {
     Ok(vods)
 }
 
-/// Seconds → `H:MM:SS` (or `M:SS` under an hour).
 fn fmt_duration_secs(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {
@@ -507,9 +469,6 @@ fn format_date(d: &str) -> String {
     }
 }
 
-/// Convert an ISO-8601 UTC `createdAt` timestamp (e.g. `2026-06-20T09:15:00Z`)
-/// into a compact uptime string relative to now (e.g. `3h 12m`). Empty on parse
-/// failure or for timestamps in the future.
 fn uptime_from_iso(iso: &str) -> String {
     let Some(started) = iso_to_epoch(iso) else {
         return String::new();
@@ -531,7 +490,6 @@ fn uptime_from_iso(iso: &str) -> String {
     }
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` into a Unix timestamp (UTC seconds).
 fn iso_to_epoch(iso: &str) -> Option<i64> {
     let bytes = iso.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
@@ -545,7 +503,6 @@ fn iso_to_epoch(iso: &str) -> Option<i64> {
     let min = n(14, 16)?;
     let sec = n(17, 19)?;
 
-    // days-from-civil (Howard Hinnant's algorithm), shifts March-based year.
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -556,10 +513,6 @@ fn iso_to_epoch(iso: &str) -> Option<i64> {
 
     Some(days * 86400 + hour * 3600 + min * 60 + sec)
 }
-
-// ---------------------------------------------------------------------------
-// Subscriptions file
-// ---------------------------------------------------------------------------
 
 pub fn load_twitch_subs() -> Vec<String> {
     let path = twitch_subs_file();
@@ -574,13 +527,11 @@ pub fn load_twitch_subs() -> Vec<String> {
         .collect()
 }
 
-/// True if `login` is already in the subscriptions file (case-insensitive).
 pub fn is_followed(login: &str) -> bool {
     let login = login.to_lowercase();
     load_twitch_subs().iter().any(|s| s.to_lowercase() == login)
 }
 
-/// Append `login` to the subscriptions file if not already present.
 pub fn follow(login: &str) -> Result<()> {
     if is_followed(login) {
         return Ok(());
@@ -599,7 +550,6 @@ pub fn follow(login: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remove `login` from the subscriptions file (case-insensitive).
 pub fn unfollow(login: &str) -> Result<()> {
     let path = twitch_subs_file();
     if !path.exists() {
@@ -635,9 +585,7 @@ mod tests {
 
     #[test]
     fn iso_epoch_known_value() {
-        // 2026-06-20T09:15:00Z == 1781946900
         assert_eq!(iso_to_epoch("2026-06-20T09:15:00Z"), Some(1781946900));
-        // The Unix epoch itself.
         assert_eq!(iso_to_epoch("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(iso_to_epoch("not-a-date"), None);
     }
@@ -663,12 +611,10 @@ mod tests {
         assert_eq!(uptime_from_iso(&epoch_to_iso(now - 5 * 60)), "5m");
     }
 
-    /// Test-only inverse of `iso_to_epoch` for building timestamps relative to now.
     fn epoch_to_iso(mut secs: i64) -> String {
         let days = secs.div_euclid(86400);
         secs = secs.rem_euclid(86400);
         let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-        // days-from-civil inverse.
         let z = days + 719468;
         let era = if z >= 0 { z } else { z - 146096 } / 146097;
         let doe = z - era * 146097;

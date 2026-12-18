@@ -1,8 +1,3 @@
-//! Shared animation helpers for the splash screen and the now-playing
-//! display: logo art, gradient colours, equalizer bars and clocks.
-//! Everything here is a pure function of elapsed time so it can be unit
-//! tested without a terminal.
-
 pub(crate) const LOGO_ART: &[&str] = &[
     "██╗░░██╗██╗██████╗░██╗",
     "██║░░██║██║██╔══██╗██║",
@@ -14,7 +9,6 @@ pub(crate) const LOGO_ART: &[&str] = &[
 
 pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Catppuccin Mocha stops the gradient sweeps through (mauve → green).
 const GRADIENT_STOPS: [(u8, u8, u8); 5] = [
     (203, 166, 247),
     (180, 190, 254),
@@ -23,17 +17,13 @@ const GRADIENT_STOPS: [(u8, u8, u8); 5] = [
     (166, 227, 161),
 ];
 
-/// How long the gradient takes to cycle through every stop.
 const GRADIENT_CYCLE_MS: u64 = 2400;
 
-/// Colour at `index` along the gradient, shifted by `elapsed_ms` so the
-/// whole sweep appears to travel. Wraps every [`GRADIENT_CYCLE_MS`].
 pub(crate) fn gradient_color(elapsed_ms: u64, index: usize) -> (u8, u8, u8) {
     let cycle = GRADIENT_CYCLE_MS as f64;
     gradient_at(((elapsed_ms % GRADIENT_CYCLE_MS) as f64) / cycle + index as f64 * 0.08)
 }
 
-/// Colour at fractional position `pos` (wrapped to 0..1) along the gradient.
 pub(crate) fn gradient_at(pos: f64) -> (u8, u8, u8) {
     let pos = pos.rem_euclid(1.0);
     let scaled = pos * (GRADIENT_STOPS.len() - 1) as f64;
@@ -45,15 +35,10 @@ pub(crate) fn gradient_at(pos: f64) -> (u8, u8, u8) {
     (lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
 }
 
-/// Bar heights (1..=max_h) for an equalizer of `bars` columns at
-/// `elapsed_ms`. Deterministic: the same time always yields the same bars,
-/// and holding the time still (paused playback) freezes the picture.
 pub(crate) fn equalizer_heights(elapsed_ms: u64, bars: usize, max_h: usize) -> Vec<usize> {
     if max_h == 0 {
         return vec![0; bars];
     }
-    // Quantised to 120 ms steps and kept to gentle frequencies: at display
-    // refresh rates the bars should sway, not strobe.
     let t = (elapsed_ms / 120) as f64 * 0.12;
     (0..bars)
         .map(|i| {
@@ -67,7 +52,6 @@ pub(crate) fn equalizer_heights(elapsed_ms: u64, bars: usize, max_h: usize) -> V
         .collect()
 }
 
-/// A `width`-cell progress bar; `fraction` is clamped to 0..=1.
 pub(crate) fn progress_bar(fraction: f64, width: usize) -> String {
     if width == 0 {
         return String::new();
@@ -88,7 +72,6 @@ pub(crate) fn progress_bar(fraction: f64, width: usize) -> String {
     bar
 }
 
-/// `m:ss`, or `h:mm:ss` past an hour. Negative/NaN input reads as `0:00`.
 pub(crate) fn format_clock(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
         return "0:00".to_string();

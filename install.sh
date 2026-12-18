@@ -1,6 +1,4 @@
 #!/bin/sh
-# curl -fsSL https://raw.githubusercontent.com/Fel-2/Vidi/main/install.sh | sh
-# PREFIX and VERSION override the install directory and release.
 set -eu
 
 REPO="Fel-2/Vidi"

@@ -229,10 +229,6 @@ fn channel_from_json(v: &Value) -> Option<Channel> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Fetchers
-// ---------------------------------------------------------------------------
-
 pub async fn fetch_trending(instance: &str, count: u32) -> Result<Vec<Video>> {
     let url = format!(
         "{}/api/v1/videos?sort=-trending&count={}&nsfw=false&skipCount=true",
@@ -332,10 +328,6 @@ pub async fn fetch_subscription_feed(
     crate::youtube::sort_videos_newest_first(&mut all);
     Ok(all)
 }
-
-// ---------------------------------------------------------------------------
-// Subscriptions
-// ---------------------------------------------------------------------------
 
 pub fn parse_handle(input: &str) -> Option<String> {
     let s = input.trim();
@@ -442,10 +434,6 @@ pub fn unsubscribe(handle: &str) -> Result<()> {
     std::fs::write(&path, out)?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Feed cache
-// ---------------------------------------------------------------------------
 
 const FEED_CACHE_MAX_AGE_SECS: u64 = 15 * 60;
 

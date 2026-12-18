@@ -1,19 +1,11 @@
-//! Import YouTube subscriptions from NewPipe JSON exports, OPML feeds
-//! (YouTube takeout pre-2021, FreeTube, Invidious) and YouTube Takeout CSV.
-//!
-//! No XML/CSV dependencies: OPML attributes and CSV columns are simple enough
-//! to scan by hand (channel URLs and IDs contain no commas or quotes).
-
 use anyhow::{Context, Result};
 
-/// One imported subscription: canonical channel URL plus display name.
 #[derive(Debug, PartialEq)]
 pub struct ImportedSub {
     pub url: String,
     pub name: Option<String>,
 }
 
-/// Parse a NewPipe `subscriptions.json` export.
 pub fn parse_newpipe_json(content: &str) -> Result<Vec<ImportedSub>> {
     let json: serde_json::Value = serde_json::from_str(content).context("not valid JSON")?;
     let subs = json
@@ -33,7 +25,6 @@ pub fn parse_newpipe_json(content: &str) -> Result<Vec<ImportedSub>> {
         .collect())
 }
 
-/// Parse an OPML export: `<outline title="Name" xmlUrl="…channel_id=UC…"/>`.
 pub fn parse_opml(content: &str) -> Result<Vec<ImportedSub>> {
     let mut out = Vec::new();
     for chunk in content.split("<outline").skip(1) {
@@ -75,8 +66,6 @@ fn unescape_xml(s: String) -> String {
         .replace("&apos;", "'")
 }
 
-/// Parse a YouTube Takeout `subscriptions.csv`
-/// (header: `Channel Id,Channel Url,Channel Title`).
 pub fn parse_takeout_csv(content: &str) -> Result<Vec<ImportedSub>> {
     let mut lines = content.lines();
     let header = lines.next().context("empty file")?;
@@ -88,7 +77,6 @@ pub fn parse_takeout_csv(content: &str) -> Result<Vec<ImportedSub>> {
             let mut cols = line.splitn(3, ',');
             let id = cols.next()?.trim();
             let _url = cols.next()?.trim();
-            // Title is the remainder; may contain commas.
             let title = cols.next().map(|t| t.trim().to_string());
             if !id.starts_with("UC") {
                 return None;
@@ -105,7 +93,6 @@ pub fn parse_takeout_csv(content: &str) -> Result<Vec<ImportedSub>> {
     Ok(out)
 }
 
-/// Parse any supported format, trying JSON → OPML → CSV in order.
 pub fn parse_any(content: &str) -> Result<Vec<ImportedSub>> {
     parse_newpipe_json(content)
         .or_else(|_| parse_opml(content))
@@ -115,8 +102,6 @@ pub fn parse_any(content: &str) -> Result<Vec<ImportedSub>> {
         })
 }
 
-/// Import subscriptions from `path` into the subscriptions file.
-/// Returns (added, skipped-as-duplicate).
 pub fn import_file(path: &str) -> Result<(usize, usize)> {
     let expanded = if let Some(rest) = path.strip_prefix("~/") {
         dirs::home_dir()

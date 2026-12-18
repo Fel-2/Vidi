@@ -1,10 +1,7 @@
-//! Thumbnail downloading and inline-image rendering (kitty / iTerm2 protocols).
-
 use crate::app::{App, AppEvent, GraphicsProtocol, ListScreen, PreviewEntry, Screen};
 use crate::config;
 use crate::models::{ItemData, Video};
 
-/// Trigger a thumbnail preview for whatever item is currently selected in `ls`.
 pub fn trigger_preview_for_selected(app: &mut App, ls: &ListScreen) {
     let filtered = ls.filtered_items();
     if ls.selected >= filtered.len() {
@@ -28,7 +25,6 @@ pub fn trigger_preview_for_selected(app: &mut App, ls: &ListScreen) {
             trigger_preview_raw(app, twitch_game_cache_key(&g.name), g.box_art.clone());
         }
         ItemData::KickStream(ref s) => {
-            // Live: the stream thumbnail. Offline: the channel avatar.
             let image = if s.is_live && !s.thumbnail.is_empty() {
                 Some(s.thumbnail.clone())
             } else if !s.avatar.is_empty() {
@@ -51,22 +47,18 @@ pub fn trigger_preview_for_selected(app: &mut App, ls: &ListScreen) {
     }
 }
 
-/// Cache key (and on-disk PNG filename stem) for a Twitch category box-art preview.
 pub fn twitch_game_cache_key(name: &str) -> String {
     format!("twitchgame_{}", sanitize(name))
 }
 
-/// Cache key for a Kick live-stream thumbnail.
 pub fn kick_stream_cache_key(slug: &str) -> String {
     format!("kick_{}", sanitize(slug))
 }
 
-/// Cache key for a Kick VOD thumbnail.
 pub fn kick_vod_cache_key(id: &str) -> String {
     format!("kickvod_{}", sanitize(id))
 }
 
-/// Lowercase alphanumeric-safe token suitable for a cache filename stem.
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|ch| {
@@ -79,7 +71,6 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-/// Cache key (and on-disk PNG filename stem) for a channel's avatar preview.
 pub fn channel_cache_key(channel_url: &str) -> String {
     let trimmed = channel_url.trim_end_matches('/');
     let host = trimmed
@@ -102,9 +93,6 @@ pub fn channel_cache_key(channel_url: &str) -> String {
     format!("channel_{}", id)
 }
 
-/// Resolve (lazily, via yt-dlp the first time) and download a channel's avatar.
-/// The avatar URL is disk-cached, so only the first hover spawns a yt-dlp; later
-/// hovers are a plain HTTP fetch like any other thumbnail.
 fn trigger_channel_preview(app: &mut App, channel_url: &str) {
     if !crate::player::is_youtube_url(channel_url) {
         return;
@@ -143,13 +131,10 @@ fn trigger_channel_preview(app: &mut App, channel_url: &str) {
     });
 }
 
-/// If the video's preview isn't cached yet, spawn an async task to download
-/// the thumbnail, then send `AppEvent::PreviewReady`.
 pub fn trigger_preview(app: &mut App, video: &Video) {
     if video.thumbnail.is_empty() || !should_fetch(app, &video.id) {
         return;
     }
-    // Insert a placeholder so we don't launch duplicate tasks.
     app.preview_cache.insert(
         video.id.clone(),
         PreviewEntry {
@@ -171,7 +156,6 @@ pub fn trigger_preview(app: &mut App, video: &Video) {
     });
 }
 
-/// Like `trigger_preview` but takes an arbitrary cache key and URL directly.
 pub fn trigger_preview_raw(app: &mut App, cache_key: String, thumbnail_url: String) {
     if !should_fetch(app, &cache_key) {
         return;
@@ -209,9 +193,6 @@ const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 8
 
 const CACHE_EXT: &str = "png";
 
-/// Longest edge, in pixels, of a stored preview. The preview area is at most
-/// 14 rows tall, so a 16:9 image is drawn into roughly 400x220 cells' worth of
-/// pixels and anything beyond this is discarded by the terminal anyway.
 const MAX_STORED_EDGE: u32 = 640;
 
 fn cache_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
@@ -222,8 +203,6 @@ fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
-/// `thumbnail` scales in both directions, so guard the case where the source is
-/// already small enough and must be left alone.
 fn downscale(img: &image::DynamicImage) -> image::DynamicImage {
     if img.width() <= MAX_STORED_EDGE && img.height() <= MAX_STORED_EDGE {
         return img.clone();
@@ -416,7 +395,6 @@ async fn fetch_thumbnail(video_id: &str, thumbnail_url: &str, cache_dir: &std::p
     false
 }
 
-/// Returns the preview cache key for the selected item in the current list screen.
 fn selected_video_id(app: &App) -> Option<String> {
     if let Screen::List(ref ls) = app.current_screen() {
         let filtered = ls.filtered_items();
@@ -443,31 +421,24 @@ fn selected_video_id(app: &App) -> Option<String> {
     None
 }
 
-/// Compute (c, r) cell dimensions for an image that fit within (max_c, max_r) without stretching.
-/// Assumes standard 8×16px terminal cells (so 1 row is twice as tall as 1 col in pixels).
 fn image_aspect_fit(bytes: &[u8], max_c: u16, max_r: u16) -> (u16, u16) {
     let (img_w, img_h) = match image_dims(bytes) {
         Some((w, h)) => (w as f32, h as f32),
         None => (16.0, 9.0),
     };
 
-    // cols_per_row: how many columns equal one row in pixel height (cell = 8px wide, 16px tall).
     let cols_per_row = (img_w / img_h) * 2.0;
 
     let c_from_r = (max_r as f32 * cols_per_row).round() as u16;
     let r_from_c = (max_c as f32 / cols_per_row).round() as u16;
 
     if c_from_r <= max_c {
-        // Height-limited: image fits within max_c columns.
         (c_from_r.max(1), max_r.max(1))
     } else {
-        // Width-limited: constrain to max_c columns.
         (max_c.max(1), r_from_c.max(1))
     }
 }
 
-/// After ratatui draws a frame, overlay the selected thumbnail using whichever
-/// inline-image protocol the terminal supports (kitty or iTerm2).
 pub fn kitty_update_display(app: &mut App) {
     if app.graphics == GraphicsProtocol::None {
         return;
@@ -511,7 +482,6 @@ pub fn kitty_update_display(app: &mut App) {
         return;
     };
 
-    // Terminal cells are ~8px wide × 16px tall, so 1 cell-row = 2 cell-columns in pixel height.
     let (display_c, display_r) = image_aspect_fit(&bytes, tw, th);
 
     match app.graphics {
@@ -523,7 +493,6 @@ pub fn kitty_update_display(app: &mut App) {
     app.kitty_displayed = Some(video_id.clone());
 }
 
-/// Emit a thumbnail via the kitty graphics protocol at the given cell position.
 fn emit_kitty_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: u16) {
     use base64::Engine;
     use std::io::Write;
@@ -532,10 +501,8 @@ fn emit_kitty_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: u
     let b64_bytes = data_b64.as_bytes();
 
     let mut stdout = std::io::stdout();
-    // Move cursor to the thumbnail area (1-indexed row/col).
     let _ = write!(stdout, "\x1b[{};{}H", ty + 1, tx + 1);
 
-    // Send in 4096-byte base64 chunks (kitty protocol limit per APC).
     const CHUNK: usize = 4096;
     let num_chunks = (b64_bytes.len() + CHUNK - 1).max(1) / CHUNK;
     for (i, chunk) in b64_bytes.chunks(CHUNK).enumerate() {
@@ -554,7 +521,6 @@ fn emit_kitty_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: u
     let _ = stdout.flush();
 }
 
-/// Emit a thumbnail via the iTerm2 inline-image protocol (also WezTerm).
 fn emit_iterm2_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: u16) {
     use base64::Engine;
     use std::io::Write;
@@ -562,9 +528,7 @@ fn emit_iterm2_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: 
     let data_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
 
     let mut stdout = std::io::stdout();
-    // Move cursor to the thumbnail area (1-indexed row/col).
     let _ = write!(stdout, "\x1b[{};{}H", ty + 1, tx + 1);
-    // width/height as bare cell counts; preserveAspectRatio keeps it undistorted.
     let _ = write!(
         stdout,
         "\x1b]1337;File=inline=1;width={};height={};preserveAspectRatio=1;size={}:{}\x07",
@@ -576,18 +540,15 @@ fn emit_iterm2_image(bytes: &[u8], tx: u16, ty: u16, display_c: u16, display_r: 
     let _ = stdout.flush();
 }
 
-/// Clear the previously displayed thumbnail for the active protocol.
 fn clear_preview(app: &App) {
     use std::io::Write;
 
     let mut stdout = std::io::stdout();
     match app.graphics {
         GraphicsProtocol::Kitty => {
-            // Delete all kitty images visible on screen.
             let _ = write!(stdout, "\x1b_Ga=d,d=a,q=2\x1b\\");
         }
         GraphicsProtocol::ITerm2 => {
-            // iTerm2 has no delete-by-id: overwrite the image cells with spaces.
             if let Some((tx, ty, tw, th)) = app.preview_thumb_area {
                 let blank = " ".repeat(tw as usize);
                 for row in 0..th {
@@ -603,8 +564,6 @@ fn clear_preview(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── thumbnail_candidates ─────────────────────────────────────────────
 
     #[test]
     fn candidates_keep_requested_url_first_then_ytimg_fallbacks() {
@@ -639,8 +598,6 @@ mod tests {
             1
         );
     }
-
-    // ── should_fetch ─────────────────────────────────────────────────────
 
     fn app_with(entry: Option<PreviewEntry>) -> App {
         let mut app = App::new(config::Config::default());
@@ -683,8 +640,6 @@ mod tests {
         }));
         assert!(should_fetch(&elapsed, "k"), "expired backoff must retry");
     }
-
-    // ── prune_thumbnail_cache ────────────────────────────────────────────
 
     fn seed(dir: &std::path::Path, n: usize) {
         let _ = std::fs::remove_dir_all(dir);
@@ -771,8 +726,6 @@ mod tests {
         );
     }
 
-    // ── image_dims ───────────────────────────────────────────────────────
-
     pub(super) fn encode(w: u32, h: u32, fmt: image::ImageFormat) -> Vec<u8> {
         let mut out = Vec::new();
         image::DynamicImage::new_rgb8(w, h)
@@ -822,15 +775,12 @@ mod tests {
 
     #[test]
     fn aspect_fit_falls_back_to_16_9_for_unreadable_data() {
-        // 8 rows of 16:9 at 2:1 cells is round(8 * 16/9 * 2) = 28 columns.
         assert_eq!(image_aspect_fit(b"garbage", 40, 8), (28, 8));
         assert_eq!(
             image_aspect_fit(b"", 40, 8),
             image_aspect_fit(&encode(1280, 720, image::ImageFormat::Jpeg), 40, 8)
         );
     }
-
-    // ── cached_thumbnail_is_real ─────────────────────────────────────────
 
     #[test]
     fn cached_placeholder_is_rejected_so_it_gets_refetched() {
@@ -879,8 +829,6 @@ mod tests {
         assert!(dir.join("notes.md").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    // ── encode_png / downscaling ─────────────────────────────────────────
 
     #[test]
     fn encoded_pngs_are_capped_to_the_stored_edge() {
@@ -934,19 +882,12 @@ mod net {
     use super::tests::encode;
     use super::*;
 
-    /// All four network checks share one tokio runtime on purpose.
-    /// `http_client` is a process-wide OnceLock whose connection pool is driven
-    /// by the runtime that first used it, so a second `#[tokio::test]` would
-    /// inherit a pool whose runtime has already been dropped and fail with
-    /// hyper's DispatchGone. The app itself has a single long-lived runtime.
     #[tokio::test]
     #[ignore = "needs network"]
     async fn fetch_smoke() {
         let dir = std::env::temp_dir().join("vidi-preview-net");
         let _ = tokio::fs::create_dir_all(&dir).await;
 
-        // 1. A video with no maxres: maxresdefault and hq720 both 404, so the
-        //    chain has to fall through to hqdefault.
         let key = "fallback-probe";
         let dest = cache_path(&dir, key);
         let _ = tokio::fs::remove_file(&dest).await;
@@ -966,8 +907,6 @@ mod net {
             "placeholder must never be cached"
         );
 
-        // 2. A video with no thumbnail at all: every candidate 404s, so the
-        //    fetch must fail rather than cache the placeholder.
         let key = "no-such-video";
         let dest = cache_path(&dir, key);
         let _ = tokio::fs::remove_file(&dest).await;
@@ -985,7 +924,6 @@ mod net {
             "nothing decodable should have been written"
         );
 
-        // 3. A 120x90 placeholder already on disk must be refetched.
         let key = "stale-placeholder";
         let dest = cache_path(&dir, key);
         std::fs::write(
@@ -1011,8 +949,6 @@ mod net {
             "stale placeholder should have been refetched"
         );
 
-        // 4. A normal 1280x720 source is stored as a PNG capped to the edge,
-        //    and is far smaller than a full-size PNG encode of the same frame.
         let key = "raw-probe";
         let dest = cache_path(&dir, key);
         let _ = tokio::fs::remove_file(&dest).await;

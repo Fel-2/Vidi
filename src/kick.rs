@@ -27,10 +27,6 @@ async fn get_json(cfg: &KickConfig, url: &str) -> Result<Value> {
     Ok(json)
 }
 
-// ---------------------------------------------------------------------------
-// Parsing helpers
-// ---------------------------------------------------------------------------
-
 fn str_at(v: &Value, path: &str) -> String {
     v.pointer(path)
         .and_then(|x| x.as_str())
@@ -42,7 +38,6 @@ fn u64_at(v: &Value, path: &str) -> u64 {
     v.pointer(path).and_then(|x| x.as_u64()).unwrap_or(0)
 }
 
-/// Build a `KickStream` from one entry of the live directory.
 fn stream_from_entry(entry: &Value) -> KickStream {
     let slug = str_at(entry, "/channel/slug");
     let title = str_at(entry, "/session_title");
@@ -72,7 +67,6 @@ fn stream_from_entry(entry: &Value) -> KickStream {
     }
 }
 
-/// Live directory page, optionally filtered to one category slug.
 pub async fn fetch_streams(
     cfg: &KickConfig,
     limit: u32,
@@ -103,7 +97,6 @@ pub async fn fetch_category_streams(
     fetch_streams(cfg, limit, Some(slug)).await
 }
 
-/// Top-level Kick categories (Games, IRL, Music, …).
 pub async fn fetch_categories(cfg: &KickConfig) -> Result<Vec<KickCategory>> {
     let json = get_json(cfg, &format!("{}/v1/categories", API_BASE)).await?;
     let arr = json.as_array().cloned().unwrap_or_default();
@@ -117,7 +110,6 @@ pub async fn fetch_categories(cfg: &KickConfig) -> Result<Vec<KickCategory>> {
         .collect())
 }
 
-/// Live status for a single channel.
 pub async fn check_channel(cfg: &KickConfig, slug: &str) -> KickStream {
     let url = format!("{}/v2/channels/{}", API_BASE, slug);
     let Ok(json) = get_json(cfg, &url).await else {
@@ -154,7 +146,6 @@ pub async fn check_channel(cfg: &KickConfig, slug: &str) -> KickStream {
     }
 }
 
-/// Live status for every followed channel, sorted live-first then by viewers.
 pub async fn fetch_subscriptions(cfg: &KickConfig) -> Result<Vec<KickStream>> {
     use tokio::task::JoinSet;
 
@@ -182,7 +173,6 @@ pub async fn fetch_subscriptions(cfg: &KickConfig) -> Result<Vec<KickStream>> {
     Ok(results)
 }
 
-/// Search the live directory for channels whose slug contains `query`.
 pub async fn search(cfg: &KickConfig, query: &str) -> Result<Vec<KickStream>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -214,10 +204,6 @@ pub async fn search(cfg: &KickConfig, query: &str) -> Result<Vec<KickStream>> {
     Ok(matches)
 }
 
-// ---------------------------------------------------------------------------
-// VODs
-// ---------------------------------------------------------------------------
-
 fn vod_from_entry(slug: &str, v: &Value) -> KickVod {
     let id = v
         .get("id")
@@ -225,7 +211,6 @@ fn vod_from_entry(slug: &str, v: &Value) -> KickVod {
         .unwrap_or_default();
     let uuid = str_at(v, "/video/uuid");
     let live = v.get("is_live").and_then(|b| b.as_bool()).unwrap_or(false);
-    // Kick reports VOD duration in milliseconds.
     let secs = u64_at(v, "/duration") / 1000;
     let url = if uuid.is_empty() {
         format!("{}/{}?video={}", WEB_BASE, slug, id)
@@ -257,7 +242,6 @@ fn vod_from_entry(slug: &str, v: &Value) -> KickVod {
     }
 }
 
-/// A channel's recent VODs. Entries still airing are marked live.
 pub async fn fetch_vods(cfg: &KickConfig, slug: &str) -> Result<Vec<KickVod>> {
     let url = format!("{}/v2/channels/{}/videos", API_BASE, slug);
     let json = get_json(cfg, &url).await?;
@@ -275,11 +259,6 @@ fn fmt_duration_secs(secs: u64) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Timestamps
-// ---------------------------------------------------------------------------
-
-/// `YYYY-MM-DD HH:MM:SS` (UTC) local to the API → seconds since the epoch.
 fn datetime_to_epoch(s: &str) -> Option<i64> {
     let (date, rest) = s.split_once(['T', ' '])?;
     let mut d = date.split('-');
@@ -310,7 +289,6 @@ fn datetime_to_epoch(s: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
-/// Compact uptime ("3h 12m") relative to now; empty on parse failure.
 fn uptime_from_datetime(s: &str) -> String {
     let Some(started) = datetime_to_epoch(s) else {
         return String::new();
@@ -332,10 +310,6 @@ fn uptime_from_datetime(s: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Subscriptions file
-// ---------------------------------------------------------------------------
-
 pub fn load_kick_subs() -> Vec<String> {
     let path = kick_subs_file();
     if !path.exists() {
@@ -349,7 +323,6 @@ pub fn load_kick_subs() -> Vec<String> {
         .collect()
 }
 
-/// True if `slug` is already in the subscriptions file (case-insensitive).
 pub fn is_followed(slug: &str) -> bool {
     let slug = slug.to_lowercase();
     load_kick_subs().iter().any(|s| s.to_lowercase() == slug)
@@ -427,7 +400,6 @@ mod tests {
 
     #[test]
     fn millisecond_durations_are_scaled() {
-        // The API reports 2042000 ms for a 34m 02s broadcast.
         assert_eq!(fmt_duration_secs(2_042_000 / 1000), "34:02");
     }
 
