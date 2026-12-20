@@ -50,6 +50,37 @@ async fn attempt_watch(
     Ok((status?, log_text))
 }
 
+async fn attempt_watch_direct(
+    app: &App,
+    video: &Video,
+    stream: &crate::innertube::DirectStream,
+    resume: Option<f64>,
+) -> Result<(std::process::ExitStatus, String)> {
+    let log = player::log_path();
+    if let Some(parent) = log.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let proxy = crate::stream_proxy::StreamProxy::start(stream).await?;
+    let mut args =
+        player::mpv_direct_watch_args(&proxy.video_url, proxy.audio_url.as_deref(), &video.title);
+    args.push(format!("--log-file={}", log.display()));
+    if let Some(start) = resume {
+        args.push(format!("--start={}", start as u64));
+    }
+    if app.config.youtube.watch_progress && !video.id.is_empty() {
+        let socket = crate::progress::socket_path();
+        args.extend(crate::progress::mpv_ipc_args(&socket));
+        tokio::spawn(crate::progress::track(socket, video.id.clone()));
+    }
+    let animated = app.config.youtube.playback_animation;
+    let status =
+        player::launch_player_status_watched(args, &video.title, animated, Some(&log)).await;
+    drop(proxy);
+    let log_text = tokio::fs::read_to_string(&log).await.unwrap_or_default();
+    let _ = tokio::fs::remove_file(&log).await;
+    Ok((status?, log_text))
+}
+
 async fn watch_video(app: &mut App, video: &Video, quality: &str) {
     let resume = if app.config.youtube.watch_progress && !video.id.is_empty() {
         crate::progress::resume_position(&video.id)
@@ -57,21 +88,50 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
         None
     };
 
-    let primary = app.config.youtube.ytdlp_client.clone();
-    let mut attempts = vec![primary.clone(), primary.clone()];
-    if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
-        attempts.push(player::YTDLP_CLIENTS_FALLBACK.to_string());
-    }
     let mut last_failure: Option<(bool, String)> = None;
-    for (index, clients) in attempts.iter().enumerate() {
-        let Ok((status, log)) = attempt_watch(app, video, quality, clients, resume).await else {
-            break;
-        };
-        let success = status.success();
-        last_failure = Some((success, log.clone()));
-        let last_attempt = index + 1 == attempts.len();
-        if success || last_attempt || !player::should_retry_playback(&log) {
-            break;
+    let mut direct_used = false;
+    let video_id =
+        youtube::video_id_from_arg(&video.id).or_else(|| youtube::video_id_from_arg(&video.url));
+    if let Some(video_id) = video_id {
+        for attempt in 0..2 {
+            let resolved = player::while_buffering(
+                &video.title,
+                crate::innertube::resolve_direct_stream(&video_id, quality),
+            )
+            .await;
+            player::mark_tui_suspended();
+            let Ok(stream) = resolved else {
+                break;
+            };
+            let Ok((status, log)) = attempt_watch_direct(app, video, &stream, resume).await else {
+                break;
+            };
+            direct_used = true;
+            let success = status.success();
+            last_failure = Some((success, log.clone()));
+            if success || attempt == 1 || !player::should_retry_playback(&log) {
+                break;
+            }
+        }
+    }
+
+    if !direct_used {
+        let primary = app.config.youtube.ytdlp_client.clone();
+        let mut attempts = vec![primary.clone(), primary.clone()];
+        if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
+            attempts.push(player::YTDLP_CLIENTS_FALLBACK.to_string());
+        }
+        for (index, clients) in attempts.iter().enumerate() {
+            let Ok((status, log)) = attempt_watch(app, video, quality, clients, resume).await
+            else {
+                break;
+            };
+            let success = status.success();
+            last_failure = Some((success, log.clone()));
+            let last_attempt = index + 1 == attempts.len();
+            if success || last_attempt || !player::should_retry_playback(&log) {
+                break;
+            }
         }
     }
 

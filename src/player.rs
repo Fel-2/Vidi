@@ -21,6 +21,10 @@ pub fn take_tui_suspended() -> bool {
     TUI_SUSPENDED.swap(false, Ordering::Relaxed)
 }
 
+pub fn mark_tui_suspended() {
+    TUI_SUSPENDED.store(true, Ordering::Relaxed);
+}
+
 pub async fn launch_external_status(args: &[&str]) -> Result<std::process::ExitStatus> {
     launch_external_status_watched(args, None).await
 }
@@ -344,6 +348,64 @@ pub fn now_playing_lines(
     lines
 }
 
+pub async fn while_buffering<F, T>(title: &str, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let start = Instant::now();
+    let mut last = start;
+    let mut anim_ms: u64 = 0;
+    let mut prev_lines: Vec<String> = Vec::new();
+    let mut prev_size = (0u16, 0u16);
+    let _ = execute!(stdout(), Hide);
+    let result = loop {
+        let now = Instant::now();
+        anim_ms += now.duration_since(last).as_millis() as u64;
+        last = now;
+        let state = crate::progress::PlaybackState {
+            position: None,
+            duration: None,
+            paused: false,
+            volume: None,
+            connected: true,
+            finished: false,
+        };
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let frame_lines = now_playing_lines(
+            title,
+            &state,
+            false,
+            anim_ms,
+            start.elapsed().as_millis() as u64,
+            w,
+            h,
+        );
+        if (w, h) != prev_size {
+            let _ = execute!(stdout(), Clear(ClearType::All));
+            prev_lines.clear();
+            prev_size = (w, h);
+        }
+        for (i, line) in frame_lines.iter().enumerate() {
+            if prev_lines.get(i) != Some(line) {
+                let _ = execute!(
+                    stdout(),
+                    MoveTo(0, i as u16),
+                    Clear(ClearType::CurrentLine),
+                    Print(line)
+                );
+            }
+        }
+        prev_lines = frame_lines;
+        tokio::select! {
+            result = &mut fut => break result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    };
+    let _ = execute!(stdout(), Show);
+    result
+}
+
 fn signal_pid(pid: u32, signal: &str) -> bool {
     #[cfg(unix)]
     {
@@ -596,7 +658,7 @@ impl StartupLogScan {
         if self.audio_track_selected
             && line.contains("][cplayer] playback restart complete")
             && line.contains("audio=eof")
-            && line.contains("video=")
+            && (line.contains("video=playing") || line.contains("video=ready"))
         {
             return Some(StartupLogEvent::RetryableFailure);
         }
@@ -661,12 +723,20 @@ async fn watch_startup_log(path: PathBuf, done: Arc<AtomicBool>) -> bool {
 }
 
 pub fn playback_error_summary(log: &str) -> Option<String> {
+    let mut fallback = None;
     for line in log.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed.contains("][d][") || trimmed.contains("][v][") || trimmed.contains("][t][") {
+            continue;
+        }
         let lower = trimmed.to_lowercase();
+        if lower.contains("exiting... (errors when loading file)") {
+            fallback.get_or_insert_with(|| crate::app::truncate(trimmed, 160));
+            continue;
+        }
         if lower.contains("error")
             || trimmed.contains("Failed to open")
             || trimmed.contains("No video or audio streams selected")
@@ -674,7 +744,7 @@ pub fn playback_error_summary(log: &str) -> Option<String> {
             return Some(crate::app::truncate(trimmed, 160));
         }
     }
-    None
+    fallback
 }
 
 pub fn spawn_detached(args: &[&str]) -> Result<()> {
@@ -785,6 +855,20 @@ pub fn mpv_watch_args(url: &str, title: &str, quality: &str, clients: &str) -> V
     args.push(format!("--ytdl-format={}", ytdl_format(quality)));
     args.extend(mpv_client_args(clients, url));
     args.push(QUIET_FFMPEG.to_string());
+    args
+}
+
+pub fn mpv_direct_watch_args(video_url: &str, audio_url: Option<&str>, title: &str) -> Vec<String> {
+    let mut args = vec!["mpv".to_string()];
+    if !title.is_empty() {
+        args.push(format!("--force-media-title={}", title));
+        args.push(format!("--script-opts-append=mpris-title={}", title));
+    }
+    if let Some(audio) = audio_url {
+        args.push(format!("--audio-file={audio}"));
+    }
+    args.push(QUIET_FFMPEG.to_string());
+    args.push(video_url.to_string());
     args
 }
 
@@ -997,6 +1081,21 @@ mod tests {
     }
 
     #[test]
+    fn mpv_direct_args_attach_audio_without_ytdl() {
+        let args = mpv_direct_watch_args(
+            "http://127.0.0.1:1234/video",
+            Some("http://127.0.0.1:1234/audio"),
+            "Title",
+        );
+        assert!(args
+            .iter()
+            .any(|a| a == "--audio-file=http://127.0.0.1:1234/audio"));
+        assert!(args.iter().any(|a| a == "--force-media-title=Title"));
+        assert!(!args.iter().any(|a| a.contains("--ytdl-format")));
+        assert_eq!(args.last().unwrap(), "http://127.0.0.1:1234/video");
+    }
+
+    #[test]
     fn mpv_args_title_with_comma() {
         let args = mpv_watch_args(
             "https://youtu.be/abc",
@@ -1188,6 +1287,12 @@ mod tests {
                      (English (US) original (default), medium)' (opus 48000 Hz 109 kbps) [default]";
         assert_eq!(scan.feed(track), None);
         assert_eq!(scan.feed(restart), Some(StartupLogEvent::RetryableFailure));
+
+        let mut scan = StartupLogScan::default();
+        assert_eq!(scan.feed(track), None);
+        let eof = "[  12.173][v][cplayer] playback restart complete @ 2.266667, \
+                   audio=eof, video=eof";
+        assert_eq!(scan.feed(eof), None);
     }
 
     #[tokio::test]
@@ -1446,6 +1551,24 @@ mod tests {
         );
         assert_eq!(playback_error_summary("all quiet\n"), None);
         assert_eq!(playback_error_summary(""), None);
+    }
+
+    #[test]
+    fn error_summary_ignores_generic_mpv_exit_line() {
+        let log = "[   5.737][e][ytdl_hook] ERROR: [youtube] 3-hZ2pv-61I: \
+                   Sign in to confirm you\u{2019}re not a bot.\n\
+                   [   7.976][i][cplayer] Exiting... (Errors when loading file)\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(summary.contains("Sign in to confirm you"), "{summary}");
+        assert!(!summary.contains("Exiting..."), "{summary}");
+
+        let only_exit = "[   7.976][i][cplayer] Exiting... (Errors when loading file)\n";
+        assert_eq!(playback_error_summary(only_exit).unwrap(), only_exit.trim());
+
+        let log = "[   0.302][d][vo/gpu-next/libplacebo]         EGL_KHR_create_context_no_error\n\
+                   [   1.000][e][stream] Failed to open http://127.0.0.1:1234/video\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(summary.contains("Failed to open"), "{summary}");
     }
 
     fn strip_ansi(s: &str) -> String {
