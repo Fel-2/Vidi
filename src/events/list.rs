@@ -816,33 +816,47 @@ async fn handle_list_item_select(app: &mut App, item: ListItem, context: ListCon
                     app.set_info("Queue is empty.");
                     return;
                 }
-                let urls: Vec<String> = app.queue.iter().map(|v| v.url.clone()).collect();
-                let mut args = player::mpv_queue_args(
-                    &urls,
-                    &app.config.youtube.video_quality,
-                    &app.config.youtube.ytdlp_client,
-                );
-                if let Some(yt) = urls.iter().find(|u| player::is_youtube_url(u)) {
-                    args.extend(player::mpv_sponsorblock_args(
-                        &app.config.youtube.sponsorblock,
-                        yt,
-                    ));
-                }
-                let title = app
-                    .queue
-                    .first()
-                    .map(|v| v.title.clone())
-                    .unwrap_or_else(|| "Queue".to_string());
                 let animated = app.config.youtube.playback_animation;
-                let _ = player::launch_player(args, &title, animated).await;
-                if app.config.youtube.update_recent {
-                    for v in &app.queue {
-                        youtube::add_to_recent(v, app.config.youtube.no_of_recent).ok();
+                if animated {
+                    let videos = app.queue.clone();
+                    let quality = app.config.youtube.video_quality.clone();
+                    let consumed =
+                        super::actions::watch_videos_sequence(app, &videos, &quality).await;
+                    app.queue.drain(..consumed.min(app.queue.len()));
+                } else {
+                    let urls: Vec<String> = app.queue.iter().map(|v| v.url.clone()).collect();
+                    let mut args = player::mpv_queue_args(
+                        &urls,
+                        &app.config.youtube.video_quality,
+                        &app.config.youtube.ytdlp_client,
+                    );
+                    if let Some(yt) = urls.iter().find(|u| player::is_youtube_url(u)) {
+                        player::extend_mpv_options(
+                            &mut args,
+                            player::mpv_sponsorblock_args(&app.config.youtube.sponsorblock, yt),
+                        );
+                    }
+                    let title = app
+                        .queue
+                        .first()
+                        .map(|v| v.title.clone())
+                        .unwrap_or_else(|| "Queue".to_string());
+                    match player::launch_player_status(args, &title, animated).await {
+                        Ok(status) if status.success() => {
+                            if app.config.youtube.update_recent {
+                                for v in &app.queue {
+                                    youtube::add_to_recent(v, app.config.youtube.no_of_recent).ok();
+                                }
+                            }
+                            let watched: Vec<String> =
+                                app.queue.iter().map(|v| v.id.clone()).collect();
+                            app.watched_ids.extend(watched);
+                            app.queue.clear();
+                        }
+                        Ok(_) => app.set_error("Playback failed."),
+                        Err(e) => app.set_error(format!("Playback failed: {e}")),
                     }
                 }
-                let watched: Vec<String> = app.queue.iter().map(|v| v.id.clone()).collect();
-                app.watched_ids.extend(watched);
-                app.queue.clear();
             }
             ItemData::Text(cmd) if cmd == "clear" => {
                 app.queue.clear();

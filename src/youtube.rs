@@ -8,32 +8,32 @@ use crate::config::{
 use crate::models::{Channel, CustomPlaylist, RecentVideos, SavedVideos, Video};
 
 pub async fn run_yt_dlp(url: &str, playlist_end: u32) -> Result<Value> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        tokio::process::Command::new("yt-dlp")
-            .args([
-                url,
-                "-J",
-                "--flat-playlist",
-                "--extractor-args",
-                "youtubetab:approximate_date",
-                "--playlist-start",
-                "1",
-                "--playlist-end",
-                &playlist_end.to_string(),
-                "--socket-timeout",
-                "15",
-                "--retries",
-                "1",
-            ])
-            .output(),
-    )
-    .await
-    .context("yt-dlp timed out")?
-    .context("Failed to run yt-dlp")?;
+    let end = playlist_end.to_string();
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.args([
+        "--ignore-config",
+        "-J",
+        "--flat-playlist",
+        "--extractor-args",
+        "youtubetab:approximate_date",
+        "--playlist-start",
+        "1",
+        "--playlist-end",
+        &end,
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
+        "--",
+        url,
+    ]);
+    let (status, stdout, stderr) =
+        crate::player::run_command_with_timeout(cmd, std::time::Duration::from_secs(60))
+            .await
+            .context("yt-dlp timed out")?;
 
-    if !output.status.success() || output.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() || stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&stderr);
         let msg = stderr.lines().last().unwrap_or("unknown error").trim();
         anyhow::bail!(
             "yt-dlp failed: {}",
@@ -41,7 +41,7 @@ pub async fn run_yt_dlp(url: &str, playlist_end: u32) -> Result<Value> {
         );
     }
 
-    serde_json::from_slice(&output.stdout).context("Failed to parse yt-dlp JSON output")
+    serde_json::from_slice(&stdout).context("Failed to parse yt-dlp JSON output")
 }
 
 pub fn parse_playlist_json(json: &Value) -> Vec<Video> {
@@ -63,8 +63,10 @@ pub fn parse_playlist_json(json: &Value) -> Vec<Video> {
         Some(Value::Array(arr)) => arr,
         _ => {
             if json.get("id").and_then(|v| v.as_str()).is_some() {
-                let v = json_to_video(json, &root_channel, &root_channel_url);
-                return if v.id.is_empty() { vec![] } else { vec![v] };
+                return json_to_video(json, &root_channel, &root_channel_url)
+                    .filter(|v| !v.id.is_empty())
+                    .into_iter()
+                    .collect();
             }
             return vec![];
         }
@@ -72,11 +74,14 @@ pub fn parse_playlist_json(json: &Value) -> Vec<Video> {
 
     entries
         .iter()
-        .map(|e| json_to_video(e, &root_channel, &root_channel_url))
+        .filter_map(|e| json_to_video(e, &root_channel, &root_channel_url))
         .collect()
 }
 
-fn json_to_video(j: &Value, fallback_channel: &str, fallback_channel_url: &str) -> Video {
+fn json_to_video(j: &Value, fallback_channel: &str, fallback_channel_url: &str) -> Option<Video> {
+    if !j.is_object() {
+        return None;
+    }
     let id = j
         .get("id")
         .and_then(|v| v.as_str())
@@ -171,7 +176,10 @@ fn json_to_video(j: &Value, fallback_channel: &str, fallback_channel_url: &str) 
 
     let is_short = url.contains("/shorts/");
 
-    Video {
+    if id.is_empty() && url.is_empty() {
+        return None;
+    }
+    Some(Video {
         id,
         title,
         url,
@@ -186,7 +194,7 @@ fn json_to_video(j: &Value, fallback_channel: &str, fallback_channel_url: &str) 
         description,
         timestamp,
         is_short,
-    }
+    })
 }
 
 pub fn apply_shorts_filter(videos: Vec<Video>, show_shorts: bool) -> Vec<Video> {
@@ -589,7 +597,7 @@ fn save_subs_live_cache_at(path: &std::path::Path, fingerprint: u64, videos: &[V
         videos: videos.to_vec(),
     };
     if let Ok(json) = serde_json::to_string(&cache) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(path, &json);
     }
 }
 
@@ -636,7 +644,7 @@ pub fn save_feed_cache(videos: &[Video]) {
         videos: videos.to_vec(),
     };
     if let Ok(json) = serde_json::to_string(&cache) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(&path, &json);
     }
 }
 
@@ -678,20 +686,31 @@ pub fn parse_search_filter(input: &str) -> (String, String) {
     (sp_param, query)
 }
 
+fn load_entries_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Vec<T> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        crate::state_store::preserve_corrupt_json(path);
+        return Vec::new();
+    };
+    let Some(entries) = value.get("entries").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| serde_json::from_value::<T>(entry.clone()).ok())
+        .collect()
+}
+
 pub fn load_recent() -> RecentVideos {
-    let path = youtube_recent_file();
-    if !path.exists() {
-        return RecentVideos::default();
+    RecentVideos {
+        entries: load_entries_file(&youtube_recent_file()),
     }
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    serde_json::from_str(&content).unwrap_or_default()
 }
 
 pub fn save_recent(recent: &RecentVideos, max: usize) -> anyhow::Result<()> {
     let path = youtube_recent_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut seen = std::collections::HashSet::new();
     let mut entries: Vec<Video> = recent
         .entries
@@ -706,11 +725,13 @@ pub fn save_recent(recent: &RecentVideos, max: usize) -> anyhow::Result<()> {
     }
     let out = RecentVideos { entries };
     let json = serde_json::to_string_pretty(&out)?;
-    std::fs::write(path, json)?;
+    crate::state_store::atomic_write_string(&path, &json)?;
     Ok(())
 }
 
 pub fn add_to_recent(video: &Video, max: usize) -> anyhow::Result<()> {
+    let path = youtube_recent_file();
+    let _lock = crate::state_store::state_lock(&path)?;
     let mut recent = load_recent();
     recent.entries.retain(|v| v.id != video.id);
     recent.entries.push(video.clone());
@@ -718,25 +739,21 @@ pub fn add_to_recent(video: &Video, max: usize) -> anyhow::Result<()> {
 }
 
 pub fn load_saved() -> SavedVideos {
-    let path = youtube_saved_file();
-    if !path.exists() {
-        return SavedVideos::default();
+    SavedVideos {
+        entries: load_entries_file(&youtube_saved_file()),
     }
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    serde_json::from_str(&content).unwrap_or_default()
 }
 
 pub fn save_saved(saved: &SavedVideos) -> anyhow::Result<()> {
     let path = youtube_saved_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(saved)?;
-    std::fs::write(path, json)?;
+    crate::state_store::atomic_write_string(&path, &json)?;
     Ok(())
 }
 
 pub fn save_video(video: &Video) -> anyhow::Result<()> {
+    let path = youtube_saved_file();
+    let _lock = crate::state_store::state_lock(&path)?;
     let mut saved = load_saved();
     if !saved.entries.iter().any(|v| v.id == video.id) {
         saved.entries.push(video.clone());
@@ -746,6 +763,8 @@ pub fn save_video(video: &Video) -> anyhow::Result<()> {
 }
 
 pub fn unsave_video(video_id: &str) -> anyhow::Result<()> {
+    let path = youtube_saved_file();
+    let _lock = crate::state_store::state_lock(&path)?;
     let mut saved = load_saved();
     saved.entries.retain(|v| v.id != video_id);
     save_saved(&saved)
@@ -753,24 +772,28 @@ pub fn unsave_video(video_id: &str) -> anyhow::Result<()> {
 
 pub fn load_custom_playlists() -> Vec<CustomPlaylist> {
     let path = youtube_custom_playlists_file();
-    if !path.exists() {
+    let Ok(content) = std::fs::read_to_string(&path) else {
         return vec![];
+    };
+    match serde_json::from_str(&content) {
+        Ok(playlists) => playlists,
+        Err(_) => {
+            crate::state_store::preserve_corrupt_json(&path);
+            vec![]
+        }
     }
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    serde_json::from_str(&content).unwrap_or_default()
 }
 
 pub fn save_custom_playlists(playlists: &[CustomPlaylist]) -> anyhow::Result<()> {
     let path = youtube_custom_playlists_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(playlists)?;
-    std::fs::write(path, json)?;
+    crate::state_store::atomic_write_string(&path, &json)?;
     Ok(())
 }
 
 pub fn save_playlist_as_custom(video: &Video) -> anyhow::Result<()> {
+    let path = youtube_custom_playlists_file();
+    let _lock = crate::state_store::state_lock(&path)?;
     let mut playlists = load_custom_playlists();
     let name = video
         .playlist_title
@@ -872,7 +895,7 @@ pub fn unsubscribe_channel(url: &str) -> anyhow::Result<()> {
     if !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(&path, out)?;
+    crate::state_store::atomic_write_string(&path, &out)?;
     Ok(())
 }
 
@@ -975,7 +998,7 @@ fn save_channel_name_cache(map: &std::collections::HashMap<String, String>) {
         std::fs::create_dir_all(parent).ok();
     }
     if let Ok(json) = serde_json::to_string(map) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(&path, &json);
     }
 }
 
@@ -1046,7 +1069,7 @@ fn save_channel_avatar_cache(map: &std::collections::HashMap<String, String>) {
         std::fs::create_dir_all(parent).ok();
     }
     if let Ok(json) = serde_json::to_string(map) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(&path, &json);
     }
 }
 

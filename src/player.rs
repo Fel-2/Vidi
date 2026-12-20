@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    },
     execute,
     style::Print,
     terminal::{
@@ -9,13 +11,164 @@ use crossterm::{
         LeaveAlternateScreen,
     },
 };
+use std::collections::HashSet;
 use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static TUI_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static PLAYBACK_STOPPED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CHILDREN: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn active_children() -> &'static Mutex<HashSet<u32>> {
+    ACTIVE_CHILDREN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) struct ActiveChildGuard {
+    pid: Option<u32>,
+}
+
+impl ActiveChildGuard {
+    pub(crate) fn register(pid: Option<u32>) -> Self {
+        if let Some(pid) = pid {
+            if let Ok(mut guard) = active_children().lock() {
+                guard.insert(pid);
+            }
+        }
+        Self { pid }
+    }
+}
+
+impl Drop for ActiveChildGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            if let Ok(mut guard) = active_children().lock() {
+                guard.remove(&pid);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_signal(pid: i32, sig: i32) {
+    if pid > 0 {
+        unsafe {
+            let _ = kill(pid, sig);
+        }
+    }
+}
+
+pub(crate) fn terminate_active_children() {
+    let pids: Vec<u32> = active_children()
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default();
+    for pid in &pids {
+        #[cfg(unix)]
+        {
+            let p = *pid as i32;
+            send_signal(-p, 15);
+            send_signal(p, 15);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    for pid in &pids {
+        #[cfg(unix)]
+        {
+            let p = *pid as i32;
+            send_signal(-p, 9);
+            send_signal(p, 9);
+        }
+    }
+}
+
+pub fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        MoveTo(0, 0),
+        Show
+    );
+}
+
+fn resume_tui() -> Result<()> {
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    Ok(())
+}
+
+struct SuspendedTui;
+
+impl Drop for SuspendedTui {
+    fn drop(&mut self) {
+        let _ = resume_tui();
+        TUI_SUSPENDED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn append_loopback_no_proxy(value: Option<std::ffi::OsString>) -> String {
+    let mut parts: Vec<String> = value
+        .unwrap_or_default()
+        .to_string_lossy()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !parts.iter().any(|p| p == host) {
+            parts.push(host.to_string());
+        }
+    }
+    parts.join(",")
+}
+
+pub(crate) fn configure_loopback_no_proxy_std(cmd: &mut std::process::Command) {
+    let no_proxy = append_loopback_no_proxy(std::env::var_os("NO_PROXY"));
+    let lower = append_loopback_no_proxy(std::env::var_os("no_proxy"));
+    cmd.env("NO_PROXY", no_proxy).env("no_proxy", lower);
+}
+
+pub(crate) fn configure_loopback_no_proxy_tokio(cmd: &mut tokio::process::Command) {
+    let no_proxy = append_loopback_no_proxy(std::env::var_os("NO_PROXY"));
+    let lower = append_loopback_no_proxy(std::env::var_os("no_proxy"));
+    cmd.env("NO_PROXY", no_proxy).env("no_proxy", lower);
+}
+
+pub(crate) fn sanitize_terminal_text(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+pub fn reset_playback_stopped() {
+    PLAYBACK_STOPPED.store(false, Ordering::Relaxed);
+}
+
+pub fn take_playback_stopped() -> bool {
+    PLAYBACK_STOPPED.swap(false, Ordering::Relaxed)
+}
+
+pub fn is_playback_stopped() -> bool {
+    PLAYBACK_STOPPED.load(Ordering::Relaxed)
+}
+
+pub fn mark_playback_stopped() {
+    PLAYBACK_STOPPED.store(true, Ordering::Relaxed);
+}
 
 pub fn take_tui_suspended() -> bool {
     TUI_SUSPENDED.swap(false, Ordering::Relaxed)
@@ -37,13 +190,15 @@ async fn launch_external_status_watched(
         anyhow::bail!("no command to run");
     }
     disable_raw_mode()?;
-    execute!(stdout(), LeaveAlternateScreen)?;
+    let _guard = SuspendedTui;
+    execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture, Show)?;
 
-    let status = match tokio::process::Command::new(args[0])
-        .args(&args[1..])
-        .spawn()
-    {
+    let mut cmd = tokio::process::Command::new(args[0]);
+    cmd.args(&args[1..]).kill_on_drop(true);
+    configure_loopback_no_proxy_tokio(&mut cmd);
+    let status = match cmd.spawn() {
         Ok(mut child) => {
+            let _child_guard = ActiveChildGuard::register(child.id());
             let status = if let Some(log) = watch_log {
                 let done = Arc::new(AtomicBool::new(false));
                 let watch = watch_startup_log(log.to_path_buf(), done);
@@ -56,7 +211,7 @@ async fn launch_external_status_watched(
                             watching = false;
                             if failure {
                                 if let Some(pid) = child.id() {
-                                    if !signal_pid(pid, "-TERM") {
+                                    if !signal_pid(pid, SIGTERM) {
                                         let _ = child.start_kill();
                                     }
                                 }
@@ -84,10 +239,6 @@ async fn launch_external_status_watched(
         Err(e) => Err(e).context("failed to run external process"),
     };
 
-    enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
-    TUI_SUSPENDED.store(true, Ordering::Relaxed);
-
     status
 }
 
@@ -95,7 +246,11 @@ pub async fn launch_external(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
     }
-    launch_external_status(args).await.map(|_| ())
+    let status = launch_external_status(args).await?;
+    if !status.success() {
+        anyhow::bail!("process exited with {status}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +338,7 @@ pub fn now_playing_lines(
     width: u16,
     height: u16,
 ) -> Vec<String> {
+    let title = sanitize_terminal_text(title);
     let enabled = color_enabled();
     let w = width as usize;
     let h = height as usize;
@@ -228,7 +384,7 @@ pub fn now_playing_lines(
     };
     inner.push(row(status, status_rgb, true, &vol_text));
 
-    let title_text = crate::app::truncate(title, content_w);
+    let title_text = crate::app::truncate(&title, content_w);
     inner.push(row(title_text, TEXT_RGB, true, ""));
 
     inner.push(blank_row());
@@ -348,7 +504,21 @@ pub fn now_playing_lines(
     lines
 }
 
-pub async fn while_buffering<F, T>(title: &str, fut: F) -> T
+fn drain_pending_input() {
+    while let Ok(true) = event::poll(Duration::ZERO) {
+        if event::read().is_err() {
+            break;
+        }
+    }
+}
+
+fn is_cancel_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('q')
+        || key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+pub async fn while_buffering<F, T>(title: &str, fut: F) -> Option<T>
 where
     F: std::future::Future<Output = T>,
 {
@@ -360,6 +530,15 @@ where
     let mut prev_size = (0u16, 0u16);
     let _ = execute!(stdout(), Hide);
     let result = loop {
+        while let Ok(true) = event::poll(Duration::ZERO) {
+            let Ok(ev) = event::read() else { break };
+            if let Event::Key(key) = ev {
+                if key.kind != event::KeyEventKind::Release && is_cancel_key(&key) {
+                    let _ = execute!(stdout(), Show);
+                    return None;
+                }
+            }
+        }
         let now = Instant::now();
         anim_ms += now.duration_since(last).as_millis() as u64;
         last = now;
@@ -398,23 +577,23 @@ where
         }
         prev_lines = frame_lines;
         tokio::select! {
-            result = &mut fut => break result,
+            result = &mut fut => break Some(result),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     };
     let _ = execute!(stdout(), Show);
+    drain_pending_input();
     result
 }
 
-fn signal_pid(pid: u32, signal: &str) -> bool {
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+fn signal_pid(pid: u32, signal: i32) -> bool {
     #[cfg(unix)]
     {
         if pid > 0 {
-            return std::process::Command::new("kill")
-                .args([signal, &pid.to_string()])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            return unsafe { kill(pid as i32, signal) == 0 };
         }
         false
     }
@@ -425,13 +604,13 @@ fn signal_pid(pid: u32, signal: &str) -> bool {
     }
 }
 
-fn signal_group_pid(pid: u32, signal: &str) {
+fn signal_group_pid(pid: u32, signal: i32) {
     #[cfg(unix)]
     {
         if pid > 0 {
-            let _ = std::process::Command::new("kill")
-                .args([signal, &format!("-{pid}")])
-                .status();
+            unsafe {
+                let _ = kill(-(pid as i32), signal);
+            }
         }
     }
     #[cfg(not(unix))]
@@ -440,13 +619,32 @@ fn signal_group_pid(pid: u32, signal: &str) {
     }
 }
 
-fn signal_group(child: &std::process::Child, signal: &str) {
+fn signal_group(child: &std::process::Child, signal: i32) {
     #[cfg(unix)]
     signal_group_pid(child.id(), signal);
     #[cfg(not(unix))]
     {
         let _ = (child, signal);
     }
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    signal_group(child, SIGTERM);
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    signal_group(child, SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 async fn run_now_playing(
@@ -471,17 +669,20 @@ async fn run_now_playing(
             let _ = execute!(stdout(), Clear(ClearType::All));
             return Ok(status);
         }
+        if let Some(message) = crate::stream_proxy::fatal_error() {
+            return Err(anyhow::anyhow!("direct stream failed: {message}"));
+        }
 
         if let Some(q) = quit_at {
             let elapsed = q.elapsed();
             if elapsed > Duration::from_secs(2) && !term_sent {
-                signal_group(child, "-TERM");
+                signal_group(child, SIGTERM);
                 #[cfg(not(unix))]
                 let _ = child.kill();
                 term_sent = true;
             }
             if elapsed > Duration::from_secs(4) && !kill_sent {
-                signal_group(child, "-KILL");
+                signal_group(child, SIGKILL);
                 let _ = child.kill();
                 kill_sent = true;
             }
@@ -531,6 +732,7 @@ async fn run_now_playing(
                 }
                 match playback_command(&key) {
                     Some(PlaybackCommand::Quit) => {
+                        PLAYBACK_STOPPED.store(true, Ordering::Relaxed);
                         if quit_at.is_none() {
                             if let Some((_, tx)) = &ipc {
                                 let _ = tx.send(ipc_json(serde_json::json!(["quit"])));
@@ -572,12 +774,15 @@ pub async fn launch_player_status_watched(
         return launch_external_status_watched(&refs, watch_log).await;
     }
 
+    drain_pending_input();
+    let _ = std::fs::create_dir_all(watch_later_dir());
     let socket = ensure_mpv_ipc_arg(&mut args);
     let mut cmd = std::process::Command::new(&args[0]);
     cmd.args(&args[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    configure_loopback_no_proxy_std(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -590,6 +795,7 @@ pub async fn launch_player_status_watched(
             return Err(e).context(format!("failed to run {}", args[0]));
         }
     };
+    let _child_guard = ActiveChildGuard::register(Some(child.id()));
 
     let watch_done = watch_log.map(|log| {
         let done = Arc::new(AtomicBool::new(false));
@@ -598,7 +804,7 @@ pub async fn launch_player_status_watched(
         let pid = child.id();
         tokio::spawn(async move {
             if watch_startup_log(log, task_done).await {
-                signal_group_pid(pid, "-TERM");
+                signal_group_pid(pid, SIGTERM);
             }
         });
         done
@@ -607,6 +813,9 @@ pub async fn launch_player_status_watched(
     let ipc = socket.map(crate::progress::spawn_ipc_session);
     let _ = execute!(stdout(), Hide);
     let result = run_now_playing(&mut child, title, ipc).await;
+    if result.is_err() {
+        stop_child(&mut child);
+    }
     if let Some(done) = watch_done {
         done.store(true, Ordering::Relaxed);
     }
@@ -652,7 +861,9 @@ impl StartupLogScan {
         }
         let failed_open = line.contains("][e][stream] Failed to open ")
             || line.contains("EDL: Could not open source file");
-        if failed_open && line.contains("googlevideo.com") {
+        let direct_failed_open = line.contains("][e][stream] Failed to open ")
+            && (line.contains("127.0.0.1:") || line.contains("localhost:"));
+        if failed_open && (line.contains("googlevideo.com") || direct_failed_open) {
             return Some(StartupLogEvent::RetryableFailure);
         }
         if self.audio_track_selected
@@ -690,7 +901,7 @@ async fn watch_startup_log(path: PathBuf, done: Arc<AtomicBool>) -> bool {
     let mut discarding = false;
     let mut buf = [0u8; 8192];
     loop {
-        if done.load(Ordering::Relaxed) {
+        if done.load(Ordering::Relaxed) || tokio::time::Instant::now() >= deadline {
             return false;
         }
         let read = match tokio::time::timeout_at(deadline, file.read(&mut buf)).await {
@@ -734,14 +945,15 @@ pub fn playback_error_summary(log: &str) -> Option<String> {
         }
         let lower = trimmed.to_lowercase();
         if lower.contains("exiting... (errors when loading file)") {
-            fallback.get_or_insert_with(|| crate::app::truncate(trimmed, 160));
+            fallback
+                .get_or_insert_with(|| crate::app::truncate(&sanitize_terminal_text(trimmed), 160));
             continue;
         }
         if lower.contains("error")
             || trimmed.contains("Failed to open")
             || trimmed.contains("No video or audio streams selected")
         {
-            return Some(crate::app::truncate(trimmed, 160));
+            return Some(crate::app::truncate(&sanitize_terminal_text(trimmed), 160));
         }
     }
     fallback
@@ -751,27 +963,85 @@ pub fn spawn_detached(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
     }
-    tokio::process::Command::new(args[0])
-        .args(&args[1..])
+    let mut cmd = tokio::process::Command::new(args[0]);
+    cmd.args(&args[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    configure_loopback_no_proxy_tokio(&mut cmd);
+    cmd.spawn()?;
     Ok(())
+}
+
+pub(crate) async fn run_command_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().context("Failed to run process")?;
+    let _guard = ActiveChildGuard::register(child.id());
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => {
+            let output = result.context("Failed to wait for process")?;
+            Ok((output.status, output.stdout, output.stderr))
+        }
+        Err(_) => anyhow::bail!("process timed out"),
+    }
+}
+
+pub(crate) async fn run_command_captured(
+    mut cmd: tokio::process::Command,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().context("Failed to run process")?;
+    let _guard = ActiveChildGuard::register(child.id());
+    let output = child
+        .wait_with_output()
+        .await
+        .context("Failed to wait for process")?;
+    Ok((output.status, output.stdout, output.stderr))
 }
 
 pub async fn run_background(args: &[&str]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
     }
-    let status = tokio::process::Command::new(args[0])
-        .args(&args[1..])
+    let mut cmd = tokio::process::Command::new(args[0]);
+    cmd.args(&args[1..])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await?;
-    if !status.success() {
-        anyhow::bail!("Process exited with {}", status);
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    configure_loopback_no_proxy_tokio(&mut cmd);
+    let child = cmd.spawn()?;
+    let _guard = ActiveChildGuard::register(child.id());
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        let tail = String::from_utf8_lossy(&output.stderr);
+        let detail: Vec<&str> = tail
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if detail.is_empty() {
+            anyhow::bail!("Process exited with {}", output.status);
+        }
+        anyhow::bail!(
+            "Process exited with {}: {}",
+            output.status,
+            detail.join(" | ")
+        );
     }
     Ok(())
 }
@@ -819,8 +1089,23 @@ pub const MIN_YTDLP_VERSION: (u32, u32, u32) = (2026, 8, 19);
 pub fn parse_ytdlp_version(raw: &str) -> Option<(u32, u32, u32)> {
     let mut parts = raw.trim().split('.');
     let mut fields = [0u32; 3];
-    for field in &mut fields {
-        *field = parts.next()?.parse().ok()?;
+    for (idx, field) in fields.iter_mut().enumerate() {
+        let part = parts.next()?;
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        if idx == 2 && digits.len() != part.len() {
+            let suffix = &part[digits.len()..];
+            if !suffix
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                return None;
+            }
+        }
+        *field = digits.parse().ok()?;
     }
     Some((fields[0], fields[1], fields[2]))
 }
@@ -846,19 +1131,57 @@ pub fn mpv_client_args(clients: &str, url: &str) -> Vec<String> {
     )]
 }
 
+fn watch_later_dir() -> PathBuf {
+    crate::config::youtube_cache_dir().join("watch-later-off")
+}
+
+fn mpv_common_args() -> Vec<String> {
+    vec![
+        "--keep-open=no".to_string(),
+        "--force-window=no".to_string(),
+        "--save-position-on-quit=no".to_string(),
+        format!("--watch-later-directory={}", watch_later_dir().display()),
+        QUIET_FFMPEG.to_string(),
+    ]
+}
+
+pub fn push_mpv_option(args: &mut Vec<String>, opt: impl Into<String>) {
+    let opt = opt.into();
+    if let Some(pos) = args.iter().position(|a| a == "--") {
+        args.insert(pos, opt);
+    } else {
+        args.push(opt);
+    }
+}
+
+pub fn extend_mpv_options<I>(args: &mut Vec<String>, opts: I)
+where
+    I: IntoIterator<Item = String>,
+{
+    for opt in opts {
+        push_mpv_option(args, opt);
+    }
+}
+
 pub fn mpv_watch_args(url: &str, title: &str, quality: &str, clients: &str) -> Vec<String> {
-    let mut args = vec!["mpv".to_string(), url.to_string()];
+    let title = sanitize_terminal_text(title);
+    let mut args = vec!["mpv".to_string()];
     if !title.is_empty() {
         args.push(format!("--force-media-title={}", title));
         args.push(format!("--script-opts-append=mpris-title={}", title));
     }
     args.push(format!("--ytdl-format={}", ytdl_format(quality)));
     args.extend(mpv_client_args(clients, url));
-    args.push(QUIET_FFMPEG.to_string());
+    args.push("--ytdl-raw-options-append=ignore-config=".to_string());
+    args.push("--ytdl=yes".to_string());
+    args.extend(mpv_common_args());
+    args.push("--".to_string());
+    args.push(url.to_string());
     args
 }
 
 pub fn mpv_direct_watch_args(video_url: &str, audio_url: Option<&str>, title: &str) -> Vec<String> {
+    let title = sanitize_terminal_text(title);
     let mut args = vec!["mpv".to_string()];
     if !title.is_empty() {
         args.push(format!("--force-media-title={}", title));
@@ -867,48 +1190,55 @@ pub fn mpv_direct_watch_args(video_url: &str, audio_url: Option<&str>, title: &s
     if let Some(audio) = audio_url {
         args.push(format!("--audio-file={audio}"));
     }
-    args.push(QUIET_FFMPEG.to_string());
+    args.push("--ytdl=no".to_string());
+    args.extend(mpv_common_args());
+    args.push("--".to_string());
     args.push(video_url.to_string());
     args
 }
 
-pub async fn resolve_stream_url(url: &str, quality: &str) -> Result<String> {
+pub async fn resolve_stream_urls(url: &str, quality: &str) -> Result<Vec<String>> {
     let selector = ytdl_format(quality);
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        tokio::process::Command::new("yt-dlp")
-            .args(["--no-warnings", "--no-playlist", "-f", &selector, "-g", url])
-            .output(),
-    )
-    .await
-    .context("yt-dlp timed out resolving the stream")?
-    .context("Failed to run yt-dlp")?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.args([
+        "--ignore-config",
+        "--no-warnings",
+        "--no-playlist",
+        "-f",
+        &selector,
+        "-g",
+        "--",
+        url,
+    ]);
+    let (status, stdout, stderr) = run_command_with_timeout(cmd, Duration::from_secs(90))
+        .await
+        .context("yt-dlp timed out resolving the stream")?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
         anyhow::bail!("yt-dlp could not resolve the stream: {}", err.trim());
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let url = stdout
+    let stdout = String::from_utf8_lossy(&stdout);
+    let urls: Vec<String> = stdout
         .lines()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    if url.is_empty() {
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if urls.is_empty() {
         anyhow::bail!("yt-dlp returned no stream URL");
     }
-    Ok(url.to_string())
+    Ok(urls)
 }
 
 pub fn mpv_queue_args(urls: &[String], quality: &str, clients: &str) -> Vec<String> {
-    let mut args = vec![
-        "mpv".to_string(),
-        format!("--ytdl-format={}", ytdl_format(quality)),
-        QUIET_FFMPEG.to_string(),
-    ];
+    let mut args = vec!["mpv".to_string()];
+    args.push(format!("--ytdl-format={}", ytdl_format(quality)));
     if let Some(yt) = urls.iter().find(|u| is_youtube_url(u)) {
         args.extend(mpv_client_args(clients, yt));
     }
+    args.push("--ytdl-raw-options-append=ignore-config=".to_string());
+    args.push("--ytdl=yes".to_string());
+    args.extend(mpv_common_args());
+    args.push("--".to_string());
     args.extend(urls.iter().cloned());
     args
 }
@@ -934,8 +1264,8 @@ pub fn prune_stale_mpv_files(dir: &std::path::Path) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let is_mpv =
-            name.starts_with("mpv-") && (name.ends_with(".log") || name.ends_with(".sock"));
+        let is_mpv = name.starts_with("mpv-")
+            && (name.ends_with(".log") || name.ends_with(".sock") || name.ends_with(".chapters"));
         if !is_mpv {
             continue;
         }
@@ -976,10 +1306,16 @@ const RETRYABLE_FAILURES: &[&str] = &[
     "HTTP error 403",
     "HTTP error 404",
     "HTTP error 5",
+    "Failed to open audio stream",
+    "Transferred a partial file",
 ];
 
 pub fn failure_is_permanent(log: &str) -> bool {
     PERMANENT_FAILURES.iter().any(|needle| log.contains(needle))
+}
+
+pub fn is_bot_check_log(log: &str) -> bool {
+    log.contains("Sign in to confirm you") || log.contains("not a bot")
 }
 
 pub fn should_retry_playback(log: &str) -> bool {
@@ -1018,9 +1354,19 @@ pub fn streamlink_args(url: &str, quality: &str, player: &str) -> Vec<String> {
         "streamlink".to_string(),
         "--player".to_string(),
         player.to_string(),
+        "--".to_string(),
         url.to_string(),
         quality.to_string(),
     ]
+}
+
+fn ytdlp_output_template(download_dir: &std::path::Path, kind: &str) -> String {
+    let dir = download_dir.to_string_lossy().replace('%', "%%");
+    format!(
+        "{}/{}/individual/%(channel)s/%(title)s.%(ext)s",
+        dir.trim_end_matches('/'),
+        kind
+    )
 }
 
 pub fn ytdlp_download_args(
@@ -1028,18 +1374,16 @@ pub fn ytdlp_download_args(
     download_dir: &std::path::Path,
     clients: &str,
 ) -> Vec<String> {
-    let output_template = download_dir
-        .join("videos")
-        .join("individual")
-        .join("%(channel)s")
-        .join("%(title)s.%(ext)s");
+    let output_template = ytdlp_output_template(download_dir, "videos");
     let mut args = vec![
         "yt-dlp".to_string(),
-        url.to_string(),
+        "--ignore-config".to_string(),
         "--output".to_string(),
-        output_template.to_string_lossy().to_string(),
+        output_template,
     ];
     args.extend(ytdlp_client_args(clients, url));
+    args.push("--".to_string());
+    args.push(url.to_string());
     args
 }
 
@@ -1048,23 +1392,21 @@ pub fn ytdlp_download_audio_args(
     download_dir: &std::path::Path,
     clients: &str,
 ) -> Vec<String> {
-    let output_template = download_dir
-        .join("audio")
-        .join("individual")
-        .join("%(channel)s")
-        .join("%(title)s.%(ext)s");
+    let output_template = ytdlp_output_template(download_dir, "audio");
     let mut args = vec![
         "yt-dlp".to_string(),
-        url.to_string(),
+        "--ignore-config".to_string(),
         "-x".to_string(),
         "-f".to_string(),
         "bestaudio".to_string(),
         "--audio-format".to_string(),
         "mp3".to_string(),
         "--output".to_string(),
-        output_template.to_string_lossy().to_string(),
+        output_template,
     ];
     args.extend(ytdlp_client_args(clients, url));
+    args.push("--".to_string());
+    args.push(url.to_string());
     args
 }
 
@@ -1091,6 +1433,8 @@ mod tests {
             .iter()
             .any(|a| a == "--audio-file=http://127.0.0.1:1234/audio"));
         assert!(args.iter().any(|a| a == "--force-media-title=Title"));
+        assert!(args.iter().any(|a| a == "--ytdl=no"));
+        assert!(args.iter().any(|a| a == "--save-position-on-quit=no"));
         assert!(!args.iter().any(|a| a.contains("--ytdl-format")));
         assert_eq!(args.last().unwrap(), "http://127.0.0.1:1234/video");
     }
@@ -1151,7 +1495,9 @@ mod tests {
     fn mpv_args_contains_url() {
         let args = mpv_watch_args("https://youtu.be/abc", "T", "1080", YTDLP_CLIENTS);
         assert_eq!(args[0], "mpv");
-        assert_eq!(args[1], "https://youtu.be/abc");
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[sep + 1], "https://youtu.be/abc");
+        assert_eq!(args.last().unwrap(), "https://youtu.be/abc");
     }
 
     #[test]
@@ -1380,7 +1726,14 @@ mod tests {
         let args = streamlink_args("twitch.tv/user", "best", "mpv");
         assert_eq!(
             args,
-            vec!["streamlink", "--player", "mpv", "twitch.tv/user", "best"]
+            vec![
+                "streamlink",
+                "--player",
+                "mpv",
+                "--",
+                "twitch.tv/user",
+                "best"
+            ]
         );
     }
 
@@ -1388,11 +1741,13 @@ mod tests {
     fn ytdlp_download_args_output_template() {
         let args = ytdlp_download_args("https://youtu.be/x", Path::new("/tmp/dl"), YTDLP_CLIENTS);
         assert_eq!(args[0], "yt-dlp");
-        assert_eq!(args[1], "https://youtu.be/x");
-        assert_eq!(args[2], "--output");
-        assert!(args[3].contains("videos/individual"));
-        assert!(args[3].contains("%(channel)s"));
+        assert!(args.contains(&"--ignore-config".to_string()));
+        let output_idx = args.iter().position(|a| a == "--output").unwrap();
+        assert!(args[output_idx + 1].contains("videos/individual"));
+        assert!(args[output_idx + 1].contains("%(channel)s"));
         assert!(args.contains(&format!("youtube:player_client={YTDLP_CLIENTS}")));
+        assert_eq!(args.last().unwrap(), "https://youtu.be/x");
+        assert_eq!(args[args.len() - 2], "--");
     }
 
     #[test]

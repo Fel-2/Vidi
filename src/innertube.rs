@@ -4,29 +4,18 @@ use serde_json::{json, Value};
 use crate::models::{Channel, Video};
 
 const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
-const CLIENT_VERSION: &str = "2.20250520.01.00";
+const CLIENT_VERSION: &str = "2.20261217.11.00";
 
 pub(crate) fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .http1_only()
             .pool_max_idle_per_host(32)
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(20))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
             .build()
             .expect("reqwest client")
-    })
-}
-
-fn client_context() -> Value {
-    json!({
-        "client": {
-            "clientName": "WEB",
-            "clientVersion": CLIENT_VERSION,
-            "hl": "en",
-            "gl": "US",
-        }
     })
 }
 
@@ -45,34 +34,266 @@ pub(crate) struct DirectStream {
     pub video_length: Option<u64>,
     pub audio_length: Option<u64>,
     pub user_agent: String,
+    pub passthrough: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveErrorKind {
+    BotCheck,
+    LoginRequired,
+    AgeGate,
+    Unplayable,
+    RateLimited,
+    Captcha,
+    NoFormats,
+    NeedsJs,
+    SabrOnly,
+    Drm,
+    ClientRejected,
+    StaleSession,
+    Transient,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolveError {
+    pub kind: ResolveErrorKind,
+    pub message: String,
+}
+
+impl ResolveError {
+    fn new(kind: ResolveErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ClientKey {
+    VisionOsYtDlp,
+    VisionOsGrayjay,
+    IosProducer,
+    AndroidTestsuite,
+    IosTestsuite,
+    VisionOsTestsuite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestShape {
+    YtDlp,
+    Grayjay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackShape {
+    None,
+    Html5Only,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ClientProfile {
+    key: ClientKey,
     client_name: &'static str,
     client_version: &'static str,
     client_number: &'static str,
     user_agent: &'static str,
+    device_make: Option<&'static str>,
+    device_model: Option<&'static str>,
+    os_name: Option<&'static str>,
+    os_version: Option<&'static str>,
+    android_sdk: Option<u32>,
+    request_shape: RequestShape,
+    send_client_headers: bool,
+    send_origin: bool,
+    send_api_format_version: bool,
+    send_visitor_header: bool,
+    visitor_in_body: bool,
+    context_user: bool,
+    context_gl: Option<&'static str>,
+    playback: PlaybackShape,
+    player_params: Option<&'static str>,
 }
 
-const VISIONOS_PROFILE: ClientProfile = ClientProfile {
+const VISIONOS_YTDLP: ClientProfile = ClientProfile {
+    key: ClientKey::VisionOsYtDlp,
     client_name: "VISIONOS",
     client_version: "1.02",
     client_number: "101",
     user_agent: VISIONOS_UA,
+    device_make: Some("Apple"),
+    device_model: Some("RealityDevice17,1"),
+    os_name: Some("visionOS"),
+    os_version: Some("26.5.23O471"),
+    android_sdk: None,
+    request_shape: RequestShape::YtDlp,
+    send_client_headers: true,
+    send_origin: true,
+    send_api_format_version: false,
+    send_visitor_header: true,
+    visitor_in_body: false,
+    context_user: false,
+    context_gl: None,
+    playback: PlaybackShape::Html5Only,
+    player_params: None,
+};
+
+const VISIONOS_GRAYJAY: ClientProfile = ClientProfile {
+    key: ClientKey::VisionOsGrayjay,
+    client_name: "VISIONOS",
+    client_version: "1.04",
+    client_number: "101",
+    user_agent: "com.google.visionos.youtube/1.04 (RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US) gzip",
+    device_make: Some("Apple"),
+    device_model: Some("RealityDevice17,1"),
+    os_name: Some("visionOS"),
+    os_version: Some("26.6.0"),
+    android_sdk: None,
+    request_shape: RequestShape::Grayjay,
+    send_client_headers: false,
+    send_origin: false,
+    send_api_format_version: true,
+    send_visitor_header: false,
+    visitor_in_body: true,
+    context_user: true,
+    context_gl: Some("US"),
+    playback: PlaybackShape::None,
+    player_params: None,
+};
+
+const VISIONOS_YTDLP_TESTSUITE: ClientProfile = ClientProfile {
+    key: ClientKey::VisionOsTestsuite,
+    client_name: "VISIONOS",
+    client_version: "1.02",
+    client_number: "101",
+    user_agent: VISIONOS_UA,
+    device_make: Some("Apple"),
+    device_model: Some("RealityDevice17,1"),
+    os_name: Some("visionOS"),
+    os_version: Some("26.5.23O471"),
+    android_sdk: None,
+    request_shape: RequestShape::YtDlp,
+    send_client_headers: true,
+    send_origin: true,
+    send_api_format_version: false,
+    send_visitor_header: true,
+    visitor_in_body: false,
+    context_user: false,
+    context_gl: None,
+    playback: PlaybackShape::Html5Only,
+    player_params: Some("2AMB"),
+};
+
+const ANDROID_TESTSUITE: ClientProfile = ClientProfile {
+    key: ClientKey::AndroidTestsuite,
+    client_name: "ANDROID",
+    client_version: "21.26.364",
+    client_number: "3",
+    user_agent: "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+    device_make: None,
+    device_model: None,
+    os_name: Some("Android"),
+    os_version: Some("11"),
+    android_sdk: Some(30),
+    request_shape: RequestShape::YtDlp,
+    send_client_headers: true,
+    send_origin: true,
+    send_api_format_version: false,
+    send_visitor_header: true,
+    visitor_in_body: false,
+    context_user: false,
+    context_gl: None,
+    playback: PlaybackShape::Html5Only,
+    player_params: Some("2AMB"),
+};
+
+const IOS_TESTSUITE: ClientProfile = ClientProfile {
+    key: ClientKey::IosTestsuite,
+    client_name: "IOS",
+    client_version: "21.26.4",
+    client_number: "5",
+    user_agent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    device_make: Some("Apple"),
+    device_model: Some("iPhone16,2"),
+    os_name: Some("iPhone"),
+    os_version: Some("18.3.2.22D82"),
+    android_sdk: None,
+    request_shape: RequestShape::YtDlp,
+    send_client_headers: true,
+    send_origin: true,
+    send_api_format_version: false,
+    send_visitor_header: true,
+    visitor_in_body: false,
+    context_user: false,
+    context_gl: None,
+    playback: PlaybackShape::Html5Only,
+    player_params: Some("2AMB"),
 };
 
 const IOS_PRODUCER_PROFILE: ClientProfile = ClientProfile {
+    key: ClientKey::IosProducer,
     client_name: "IOS_PRODUCER",
     client_version: "0.147.945",
     client_number: "92",
     user_agent: IOS_PRODUCER_UA,
+    device_make: Some("Apple"),
+    device_model: Some("iPhone16,2"),
+    os_name: Some("iPhone"),
+    os_version: Some("18.3.2.22D82"),
+    android_sdk: None,
+    request_shape: RequestShape::YtDlp,
+    send_client_headers: true,
+    send_origin: true,
+    send_api_format_version: false,
+    send_visitor_header: true,
+    visitor_in_body: false,
+    context_user: false,
+    context_gl: None,
+    playback: PlaybackShape::Html5Only,
+    player_params: None,
 };
+
+const DIRECT_PROFILES: [&ClientProfile; 6] = [
+    &VISIONOS_YTDLP_TESTSUITE,
+    &ANDROID_TESTSUITE,
+    &IOS_TESTSUITE,
+    &VISIONOS_YTDLP,
+    &VISIONOS_GRAYJAY,
+    &IOS_PRODUCER_PROFILE,
+];
+
+#[derive(Clone)]
+struct VideoCandidate {
+    url: String,
+    content_type: String,
+    length: Option<u64>,
+    height: u64,
+    fps: u64,
+    bitrate: u64,
+}
+
+#[derive(Clone)]
+struct AudioCandidate {
+    url: String,
+    content_type: String,
+    length: Option<u64>,
+    rank: (u8, u8, u8, u64),
+}
 
 fn direct_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .http1_only()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .expect("reqwest client")
@@ -139,13 +360,6 @@ fn extract_ytcfg(html: &str) -> Value {
     Value::Object(merged)
 }
 
-fn find_number_after(html: &str, needle: &str) -> Option<u64> {
-    let idx = html.find(needle)? + needle.len();
-    let rest = html[idx..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
 fn find_json_string(html: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let idx = html.find(&needle)? + needle.len();
@@ -153,27 +367,163 @@ fn find_json_string(html: &str, key: &str) -> Option<String> {
     Some(html[idx..idx + end].to_string())
 }
 
-fn collect_cookies(resp: &reqwest::Response) -> String {
-    let mut parts = Vec::new();
-    for value in resp.headers().get_all("set-cookie").iter() {
-        let Ok(text) = value.to_str() else {
-            continue;
-        };
-        let pair = text.split(';').next().unwrap_or("").trim();
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if !name.is_empty() && !value.is_empty() {
-            parts.push(format!("{name}={value}"));
-        }
+#[derive(Clone, Debug)]
+struct CookieEntry {
+    value: String,
+    expires: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CookieJar {
+    entries: std::collections::BTreeMap<String, CookieEntry>,
+}
+
+fn parse_http_date(raw: &str) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let (_, rest) = raw.trim().split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
     }
-    parts.join("; ")
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second;
+    if secs < 0 {
+        None
+    } else {
+        Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    }
+}
+
+impl CookieJar {
+    fn seed_defaults() -> Self {
+        let mut jar = Self::default();
+        jar.set("PREF", "hl=en&tz=UTC");
+        jar.set("SOCS", "CAI");
+        jar
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        self.entries.insert(
+            name.to_string(),
+            CookieEntry {
+                value: value.to_string(),
+                expires: None,
+            },
+        );
+    }
+
+    fn merge_headers(&mut self, headers: &reqwest::header::HeaderMap) -> usize {
+        let mut merged = 0;
+        for value in headers.get_all("set-cookie").iter() {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let parts: Vec<&str> = text.split(';').collect();
+            let Some(pair) = parts.first() else {
+                continue;
+            };
+            let Some((name, raw_value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let value = raw_value.trim();
+            let mut expired = value.is_empty();
+            let mut max_age: Option<i64> = None;
+            let mut expires: Option<std::time::SystemTime> = None;
+            for attr in parts.iter().skip(1) {
+                let attr = attr.trim();
+                if let Some((k, v)) = attr.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("max-age") {
+                        if let Ok(secs) = v.trim().parse::<i64>() {
+                            max_age = Some(secs);
+                        }
+                    } else if k.trim().eq_ignore_ascii_case("expires") {
+                        expires = parse_http_date(v.trim());
+                    }
+                }
+            }
+            if max_age.is_some_and(|s| s <= 0) {
+                expired = true;
+            }
+            if let Some(exp) = expires {
+                if exp <= std::time::SystemTime::now() {
+                    expired = true;
+                }
+            }
+            if expired {
+                self.entries.remove(name);
+            } else {
+                self.entries.insert(
+                    name.to_string(),
+                    CookieEntry {
+                        value: value.to_string(),
+                        expires: max_age
+                            .map(|s| {
+                                std::time::SystemTime::now()
+                                    + std::time::Duration::from_secs(s.max(0) as u64)
+                            })
+                            .or(expires),
+                    },
+                );
+                merged += 1;
+            }
+        }
+        merged
+    }
+
+    fn header_value(&self) -> String {
+        let now = std::time::SystemTime::now();
+        self.entries
+            .iter()
+            .filter(|(_, c)| c.expires.is_none_or(|e| e > now))
+            .map(|(k, c)| format!("{k}={}", c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 fn random_cpn() -> String {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    use std::io::Read;
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes
+                .iter()
+                .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+                .collect();
+        }
+    }
     let mut x = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -193,8 +543,7 @@ fn random_cpn() -> String {
 struct PlayerSession {
     api_key: String,
     visitor_data: String,
-    sts: u64,
-    cookies: String,
+    cookies: CookieJar,
 }
 
 struct CachedSession {
@@ -202,46 +551,68 @@ struct CachedSession {
     fetched: std::time::Instant,
 }
 
-const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(900);
 
-static SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedSession>>> =
+static SESSION_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedSession>>> =
     std::sync::OnceLock::new();
 
 async fn cached_player_session(refresh: bool) -> Result<PlayerSession> {
-    let cache = SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let cache = SESSION_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     if !refresh {
-        if let Ok(guard) = cache.lock() {
-            if let Some(cached) = guard.as_ref() {
-                if cached.fetched.elapsed() < SESSION_TTL {
-                    return Ok(cached.session.clone());
-                }
+        let guard = cache.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.fetched.elapsed() < SESSION_TTL {
+                return Ok(cached.session.clone());
+            }
+        }
+    }
+    let mut guard = cache.lock().await;
+    if !refresh {
+        if let Some(cached) = guard.as_ref() {
+            if cached.fetched.elapsed() < SESSION_TTL {
+                return Ok(cached.session.clone());
             }
         }
     }
     let session = fetch_player_session().await?;
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedSession {
-            session: session.clone(),
-            fetched: std::time::Instant::now(),
-        });
-    }
+    *guard = Some(CachedSession {
+        session: session.clone(),
+        fetched: std::time::Instant::now(),
+    });
     Ok(session)
 }
 
+async fn persist_session_snapshot(session: &PlayerSession) {
+    let cache = SESSION_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some(cached) = guard.as_mut() {
+        cached.session = session.clone();
+    }
+}
+
 async fn fetch_player_session() -> Result<PlayerSession> {
+    let mut jar = CookieJar::seed_defaults();
     let resp = direct_http_client()
         .get("https://www.youtube.com/")
         .header(reqwest::header::USER_AGENT, DIRECT_WEB_UA)
-        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
-        .header(reqwest::header::COOKIE, "PREF=hl=en&gl=US")
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-us,en;q=0.5")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header(reqwest::header::COOKIE, jar.header_value())
         .send()
         .await
-        .context("YouTube homepage request failed")?;
+        .map_err(|err| anyhow::anyhow!("YouTube homepage request failed: {}", err.without_url()))?;
     if !resp.status().is_success() {
         anyhow::bail!("YouTube homepage returned HTTP {}", resp.status());
     }
-    let cookies = collect_cookies(&resp);
-    let html = resp.text().await.context("reading YouTube homepage")?;
+    jar.merge_headers(resp.headers());
+    let html = resp
+        .text()
+        .await
+        .map_err(|err| anyhow::anyhow!("reading YouTube homepage: {}", err.without_url()))?;
     let cfg = extract_ytcfg(&html);
     let api_key = cfg
         .get("INNERTUBE_API_KEY")
@@ -259,22 +630,16 @@ async fn fetch_player_session() -> Result<PlayerSession> {
                 .map(str::to_string)
         })
         .or_else(|| find_json_string(&html, "VISITOR_DATA"))
-        .context("YouTube homepage did not expose visitor data")?;
-    let sts = cfg
-        .get("STS")
-        .and_then(Value::as_u64)
         .or_else(|| {
-            cfg.get("STS")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse().ok())
+            jar.entries
+                .get("VISITOR_INFO1_LIVE")
+                .map(|c| c.value.clone())
         })
-        .or_else(|| find_number_after(&html, "\"STS\":"))
-        .context("YouTube homepage did not expose a signature timestamp")?;
+        .context("YouTube homepage did not expose visitor data")?;
     Ok(PlayerSession {
         api_key,
         visitor_data,
-        sts,
-        cookies,
+        cookies: jar,
     })
 }
 
@@ -306,21 +671,246 @@ fn format_length(format: &Value) -> Option<u64> {
     })
 }
 
+fn format_bitrate(format: &Value) -> u64 {
+    format
+        .get("averageBitrate")
+        .and_then(Value::as_u64)
+        .or_else(|| format.get("bitrate").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn url_has_n_challenge(url: &str) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if parsed
+            .query_pairs()
+            .any(|(key, value)| key == "n" && !value.is_empty())
+        {
+            return true;
+        }
+        let path = parsed.path();
+        return path.contains("/n/");
+    }
+    url.contains("&n=") || url.contains("?n=")
+}
+
+fn format_needs_js(format: &Value) -> bool {
+    if format
+        .get("signatureCipher")
+        .or_else(|| format.get("cipher"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    format
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(url_has_n_challenge)
+}
+
+fn format_direct_url(format: &Value) -> Option<&str> {
+    if format
+        .get("drmFamilies")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if format_needs_js(format) {
+        return None;
+    }
+    format
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+}
+
+fn nominal_height(format: &Value) -> u64 {
+    let height = format.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let width = format.get("width").and_then(Value::as_u64).unwrap_or(0);
+    if width > 0 && height > 0 {
+        width.min(height)
+    } else if height > 0 {
+        height
+    } else {
+        format
+            .get("qualityLabel")
+            .and_then(Value::as_str)
+            .map(|label| {
+                label
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn consider_video(
+    best: &mut Option<VideoCandidate>,
+    format: &Value,
+    limit: Option<u64>,
+) -> Option<()> {
+    let mime = format.get("mimeType").and_then(Value::as_str)?;
+    if !mime.starts_with("video/") {
+        return None;
+    }
+    let url = format_direct_url(format)?;
+    let height = nominal_height(format);
+    if limit.is_some_and(|l| height > l) {
+        return None;
+    }
+    let fps = format.get("fps").and_then(Value::as_u64).unwrap_or(0);
+    let bitrate = format_bitrate(format);
+    let better = best
+        .as_ref()
+        .map(|c| (height, fps, bitrate) > (c.height, c.fps, c.bitrate))
+        .unwrap_or(true);
+    if better {
+        *best = Some(VideoCandidate {
+            url: url.to_string(),
+            content_type: format_content_type(format),
+            length: format_length(format),
+            height,
+            fps,
+            bitrate,
+        });
+    }
+    Some(())
+}
+
+fn audio_candidate(format: &Value) -> Option<AudioCandidate> {
+    let mime = format.get("mimeType").and_then(Value::as_str)?;
+    if !mime.starts_with("audio/") {
+        return None;
+    }
+    let url = format_direct_url(format)?;
+    let track = format.get("audioTrack");
+    let display_name = track
+        .and_then(|t| t.get("displayName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let descriptive = display_name.contains("descriptive");
+    let original = display_name.contains("original");
+    let default_track = track
+        .and_then(|t| t.get("audioIsDefault"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let track_rank = if descriptive {
+        0
+    } else if original {
+        3
+    } else if default_track {
+        2
+    } else {
+        1
+    };
+    let is_drc = format
+        .get("isDrc")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_vb = format.get("isVb").and_then(Value::as_bool).unwrap_or(false);
+    let clean_rank = u8::from(!is_drc && !is_vb);
+    let channels = format
+        .get("audioChannels")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let stereo_rank = u8::from(channels == 0 || channels <= 2);
+    let bitrate = format_bitrate(format);
+    Some(AudioCandidate {
+        url: url.to_string(),
+        content_type: format_content_type(format),
+        length: format_length(format),
+        rank: (track_rank, clean_rank, stereo_rank, bitrate),
+    })
+}
+
+fn normalize_reason(text: &str) -> String {
+    text.to_lowercase().replace('\u{2019}', "'")
+}
+
+fn value_text(value: &Value) -> Option<String> {
+    value
+        .get("simpleText")
+        .and_then(Value::as_str)
+        .or_else(|| value.pointer("/runs/0/text").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn playability_reason_text(data: &Value) -> String {
+    if let Some(reason) = data
+        .pointer("/playabilityStatus/reason")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+    {
+        return reason.to_string();
+    }
+    for ptr in [
+        "/playabilityStatus/errorScreen/playerErrorMessageRenderer/reason",
+        "/playabilityStatus/errorScreen/playerErrorMessageRenderer/subreason",
+        "/playabilityStatus/errorScreen/playerInterstitialRenderer/content/interstitialViewModel/title",
+        "/playabilityStatus/errorScreen/playerInterstitialRenderer/content/interstitialViewModel/description",
+    ] {
+        if let Some(text) = data.pointer(ptr).and_then(value_text) {
+            return text;
+        }
+    }
+    "unknown reason".to_string()
+}
+
+fn has_captcha(data: &Value) -> bool {
+    data.pointer("/playabilityStatus/playerCaptchaViewModel")
+        .is_some()
+        || data
+            .pointer("/playabilityStatus/errorScreen/playerCaptchaViewModel")
+            .is_some()
+}
+
+fn classify_playability_failure(data: &Value, status: &str, reason: &str) -> ResolveErrorKind {
+    let lower = normalize_reason(reason);
+    if lower.contains("not a bot") {
+        return ResolveErrorKind::BotCheck;
+    }
+    if has_captcha(data) || lower.contains("captcha") {
+        return ResolveErrorKind::Captcha;
+    }
+    if lower.contains("try again later") || lower.contains("too many requests") {
+        return ResolveErrorKind::RateLimited;
+    }
+    if status == "AGE_CHECK_REQUIRED"
+        || status == "AGE_VERIFICATION_REQUIRED"
+        || lower.contains("age-restricted")
+        || lower.contains("age restricted")
+    {
+        return ResolveErrorKind::AgeGate;
+    }
+    if status == "LOGIN_REQUIRED" {
+        return ResolveErrorKind::LoginRequired;
+    }
+    ResolveErrorKind::Unplayable
+}
+
 pub(crate) fn parse_direct_stream(
     data: &Value,
     quality: &str,
     user_agent: &str,
-) -> Result<DirectStream> {
+) -> std::result::Result<DirectStream, ResolveError> {
     let status = data
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
         .unwrap_or("");
     if status != "OK" {
-        let reason = data
-            .pointer("/playabilityStatus/reason")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown reason");
-        anyhow::bail!("YouTube returned {}: {}", status, reason);
+        let reason = playability_reason_text(data);
+        let kind = classify_playability_failure(data, status, &reason);
+        return Err(ResolveError::new(
+            kind,
+            format!("YouTube returned {status}: {reason}"),
+        ));
     }
     let adaptive = data
         .pointer("/streamingData/adaptiveFormats")
@@ -332,224 +922,546 @@ pub(crate) fn parse_direct_stream(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let limit = height_limit(quality);
-    let mut best_video: Option<(String, u64, u64, u64, String, Option<u64>)> = None;
+    let mut needs_js = 0usize;
+    let mut drm = 0usize;
     for format in adaptive.iter().chain(muxed.iter()) {
-        let Some(mime) = format.get("mimeType").and_then(Value::as_str) else {
-            continue;
-        };
-        if !mime.starts_with("video/") {
-            continue;
-        }
         if format
             .get("drmFamilies")
             .and_then(Value::as_array)
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
+            .is_some_and(|a| !a.is_empty())
         {
+            drm += 1;
             continue;
         }
-        let Some(url) = format.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        let height = format.get("height").and_then(Value::as_u64).unwrap_or(0);
-        if limit.is_some_and(|l| height > l) {
-            continue;
-        }
-        let fps = format.get("fps").and_then(Value::as_u64).unwrap_or(0);
-        let bitrate = format.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-        let better = best_video
-            .as_ref()
-            .map(|(_, h, f, b, _, _)| (height, fps, bitrate) > (*h, *f, *b))
-            .unwrap_or(true);
-        if better {
-            best_video = Some((
-                url.to_string(),
-                height,
-                fps,
-                bitrate,
-                format_content_type(format),
-                format_length(format),
-            ));
+        if format_needs_js(format) {
+            needs_js += 1;
         }
     }
-    let mut best_audio: Option<(String, bool, u64, String, Option<u64>)> = None;
-    for format in adaptive.iter() {
-        let Some(mime) = format.get("mimeType").and_then(Value::as_str) else {
+    let limit = height_limit(quality);
+    let mut adaptive_video = None;
+    for format in &adaptive {
+        consider_video(&mut adaptive_video, format, limit);
+    }
+    let mut muxed_video = None;
+    for format in &muxed {
+        consider_video(&mut muxed_video, format, limit);
+    }
+    let mut best_audio: Option<AudioCandidate> = None;
+    for format in &adaptive {
+        let Some(candidate) = audio_candidate(format) else {
             continue;
         };
-        if !mime.starts_with("audio/") {
-            continue;
-        }
-        if format
-            .get("drmFamilies")
-            .and_then(Value::as_array)
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let Some(url) = format.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        let bitrate = format.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-        let default_track = format
-            .pointer("/audioTrack/audioIsDefault")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let better = best_audio
             .as_ref()
-            .map(|(_, d, b, _, _)| (default_track, bitrate) > (*d, *b))
+            .map(|c| candidate.rank > c.rank)
             .unwrap_or(true);
         if better {
-            best_audio = Some((
-                url.to_string(),
-                default_track,
-                bitrate,
-                format_content_type(format),
-                format_length(format),
-            ));
+            best_audio = Some(candidate);
         }
     }
-    let (video_url, _, _, _, video_content_type, video_length) =
-        best_video.context("YouTube returned no playable video format")?;
-    let (audio_url, _, _, audio_content_type, audio_length) =
-        best_audio.context("YouTube returned no playable audio format")?;
-    Ok(DirectStream {
-        video_url,
-        audio_url: Some(audio_url),
-        video_content_type,
-        audio_content_type: Some(audio_content_type),
-        video_length,
-        audio_length,
-        user_agent: user_agent.to_string(),
-    })
+    if let (Some(video), Some(audio)) = (adaptive_video, best_audio) {
+        return Ok(DirectStream {
+            video_url: video.url,
+            audio_url: Some(audio.url),
+            video_content_type: video.content_type,
+            audio_content_type: Some(audio.content_type),
+            video_length: video.length,
+            audio_length: audio.length,
+            user_agent: user_agent.to_string(),
+            passthrough: false,
+        });
+    }
+    if let Some(video) = muxed_video {
+        return Ok(DirectStream {
+            video_url: video.url,
+            audio_url: None,
+            video_content_type: video.content_type,
+            audio_content_type: None,
+            video_length: video.length,
+            audio_length: None,
+            user_agent: user_agent.to_string(),
+            passthrough: false,
+        });
+    }
+    let has_sabr = data
+        .pointer("/streamingData/serverAbrStreamingUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.is_empty());
+    if needs_js > 0 {
+        return Err(ResolveError::new(
+            ResolveErrorKind::NeedsJs,
+            "YouTube returned only JavaScript-challenged (n/signature) formats",
+        ));
+    }
+    if has_sabr {
+        return Err(ResolveError::new(
+            ResolveErrorKind::SabrOnly,
+            "YouTube returned only SABR streaming formats",
+        ));
+    }
+    if drm > 0 {
+        return Err(ResolveError::new(
+            ResolveErrorKind::Drm,
+            "YouTube returned only DRM-protected formats",
+        ));
+    }
+    Err(ResolveError::new(
+        ResolveErrorKind::NoFormats,
+        "YouTube returned no playable direct video and audio formats",
+    ))
 }
 
-fn direct_client_context(profile: &ClientProfile, visitor_data: &str) -> Value {
-    if profile.client_name == "VISIONOS" {
-        json!({
-            "clientName": "VISIONOS",
-            "clientVersion": profile.client_version,
-            "deviceMake": "Apple",
-            "deviceModel": "RealityDevice17,1",
-            "userAgent": profile.user_agent,
-            "osName": "visionOS",
-            "osVersion": "26.5.23O471",
-            "visitorData": visitor_data,
-            "hl": "en",
-            "gl": "US"
-        })
-    } else {
-        json!({
-            "clientName": profile.client_name,
-            "clientVersion": profile.client_version,
-            "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
-            "userAgent": profile.user_agent,
-            "osName": "iPhone",
-            "osVersion": "18.3.2.22D82",
-            "visitorData": visitor_data,
-            "hl": "en",
-            "gl": "US"
-        })
+fn direct_client_context(profile: &ClientProfile, session: &PlayerSession) -> Value {
+    let mut client = serde_json::Map::new();
+    client.insert("clientName".into(), json!(profile.client_name));
+    client.insert("clientVersion".into(), json!(profile.client_version));
+    if let Some(v) = profile.device_make {
+        client.insert("deviceMake".into(), json!(v));
     }
+    if let Some(v) = profile.device_model {
+        client.insert("deviceModel".into(), json!(v));
+    }
+    if let Some(v) = profile.os_name {
+        client.insert("osName".into(), json!(v));
+    }
+    if let Some(v) = profile.os_version {
+        client.insert("osVersion".into(), json!(v));
+    }
+    if let Some(v) = profile.android_sdk {
+        client.insert("androidSdkVersion".into(), json!(v));
+    }
+    if profile.request_shape == RequestShape::YtDlp {
+        client.insert("userAgent".into(), json!(profile.user_agent));
+    }
+    client.insert("hl".into(), json!("en"));
+    if profile.request_shape == RequestShape::YtDlp {
+        client.insert("timeZone".into(), json!("UTC"));
+        client.insert("utcOffsetMinutes".into(), json!(0));
+    }
+    if profile.visitor_in_body {
+        client.insert("visitorData".into(), json!(session.visitor_data));
+    }
+    if let Some(gl) = profile.context_gl {
+        client.insert("gl".into(), json!(gl));
+    }
+    Value::Object(client)
+}
+
+fn player_request_url(profile: &ClientProfile, session: &PlayerSession, video_id: &str) -> String {
+    match profile.request_shape {
+        RequestShape::YtDlp => {
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_string()
+        }
+        RequestShape::Grayjay => format!(
+            "https://www.youtube.com/youtubei/v1/player?key={}&prettyPrint=false&t={}&id={}",
+            session.api_key,
+            &random_cpn()[..12],
+            video_id
+        ),
+    }
+}
+
+fn player_request_body(profile: &ClientProfile, session: &PlayerSession, video_id: &str) -> Value {
+    let client = direct_client_context(profile, session);
+    let mut context = serde_json::Map::new();
+    context.insert("client".into(), client);
+    if profile.context_user {
+        context.insert("user".into(), json!({"lockedSafetyMode": false}));
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("videoId".into(), json!(video_id));
+    if profile.request_shape == RequestShape::Grayjay {
+        body.insert("cpn".into(), json!(random_cpn()));
+    }
+    if let Some(params) = profile.player_params {
+        body.insert("params".into(), json!(params));
+    }
+    body.insert("contentCheckOk".into(), json!(true));
+    body.insert("racyCheckOk".into(), json!(true));
+    body.insert("context".into(), Value::Object(context));
+    if profile.playback == PlaybackShape::Html5Only {
+        body.insert(
+            "playbackContext".into(),
+            json!({
+                "contentPlaybackContext": {
+                    "html5Preference": "HTML5_PREF_WANTS"
+                }
+            }),
+        );
+    }
+    Value::Object(body)
 }
 
 async fn fetch_player_data(
-    session: &PlayerSession,
+    session: &mut PlayerSession,
     video_id: &str,
     profile: &ClientProfile,
-) -> Result<Value> {
-    let body = json!({
-        "videoId": video_id,
-        "cpn": random_cpn(),
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-        "context": {
-            "client": direct_client_context(profile, &session.visitor_data),
-            "user": {"lockedSafetyMode": false}
-        },
-        "playbackContext": {
-            "contentPlaybackContext": {
-                "html5Preference": "HTML5_PREF_WANTS",
-                "signatureTimestamp": session.sts,
-                "referer": format!("https://www.youtube.com/watch?v={video_id}")
-            }
-        }
-    });
-    let url = format!(
-        "https://www.youtube.com/youtubei/v1/player?key={}&prettyPrint=false&id={}",
-        session.api_key, video_id
-    );
+) -> std::result::Result<Value, ResolveError> {
+    let url = player_request_url(profile, session, video_id);
+    let body = player_request_body(profile, session, video_id);
     let mut request = direct_http_client()
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::USER_AGENT, profile.user_agent)
-        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .header("x-youtube-client-name", profile.client_number)
-        .header("x-youtube-client-version", profile.client_version)
-        .header("X-Goog-Visitor-Id", &session.visitor_data)
-        .header("Origin", "https://www.youtube.com");
-    if !session.cookies.is_empty() {
-        request = request.header(reqwest::header::COOKIE, &session.cookies);
+        .header(reqwest::header::USER_AGENT, profile.user_agent);
+    if profile.request_shape == RequestShape::YtDlp {
+        request = request
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-us,en;q=0.5")
+            .header("Sec-Fetch-Mode", "navigate");
+    } else {
+        request = request.header(reqwest::header::ACCEPT_LANGUAGE, "en-US, en;q=0.9");
     }
-    let resp = request
-        .body(body.to_string())
-        .send()
-        .await
-        .context("YouTube player request failed")?;
-    if !resp.status().is_success() {
-        anyhow::bail!("YouTube player returned HTTP {}", resp.status());
+    if profile.send_client_headers {
+        request = request
+            .header("X-YouTube-Client-Name", profile.client_number)
+            .header("X-YouTube-Client-Version", profile.client_version);
     }
-    resp.json()
-        .await
-        .context("YouTube player returned invalid JSON")
+    if profile.send_origin {
+        request = request.header("Origin", "https://www.youtube.com");
+    }
+    if profile.send_visitor_header {
+        request = request.header("X-Goog-Visitor-Id", &session.visitor_data);
+    }
+    if profile.send_api_format_version {
+        request = request.header("X-Goog-Api-Format-Version", "2");
+    }
+    if profile.request_shape == RequestShape::YtDlp {
+        let cookies = session.cookies.header_value();
+        if !cookies.is_empty() {
+            request = request.header(reqwest::header::COOKIE, cookies);
+        }
+    }
+    let resp = request.body(body.to_string()).send().await.map_err(|err| {
+        ResolveError::new(
+            ResolveErrorKind::Transient,
+            format!("YouTube player request failed: {}", err.without_url()),
+        )
+    })?;
+    session.cookies.merge_headers(resp.headers());
+    let status = resp.status();
+    if !status.is_success() {
+        let kind = match status.as_u16() {
+            429 => ResolveErrorKind::RateLimited,
+            401 => ResolveErrorKind::StaleSession,
+            500..=599 => ResolveErrorKind::Transient,
+            _ => ResolveErrorKind::ClientRejected,
+        };
+        return Err(ResolveError::new(
+            kind,
+            format!("YouTube player returned HTTP {status}"),
+        ));
+    }
+    let json: Value = resp.json().await.map_err(|err| {
+        ResolveError::new(
+            ResolveErrorKind::Transient,
+            format!(
+                "YouTube player returned invalid JSON: {}",
+                err.without_url()
+            ),
+        )
+    })?;
+    if let Some(visitor) = json
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        session.visitor_data = visitor.to_string();
+    }
+    Ok(json)
 }
 
-pub(crate) async fn resolve_direct_stream(video_id: &str, quality: &str) -> Result<DirectStream> {
-    if video_id.is_empty() {
-        anyhow::bail!("missing YouTube video id");
-    }
-    let mut last_error = None;
-    let mut refresh = false;
-    for attempt in 0..3 {
-        let session = match cached_player_session(refresh).await {
-            Ok(session) => session,
-            Err(err) => {
-                last_error = Some(err);
-                refresh = true;
-                continue;
-            }
-        };
-        refresh = true;
-        for profile in [&VISIONOS_PROFILE, &IOS_PRODUCER_PROFILE] {
-            let result = async {
-                let data = fetch_player_data(&session, video_id, profile).await?;
-                parse_direct_stream(&data, quality, profile.user_agent)
-            }
-            .await;
-            match result {
-                Ok(stream) => return Ok(stream),
-                Err(err) => last_error = Some(err),
-            }
-        }
-        if attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        }
-    }
-    if let Some(err) = last_error {
-        Err(err)
+fn manifest_direct_stream(data: &Value, user_agent: &str) -> Option<DirectStream> {
+    let (url, content_type) = if let Some(url) = data
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    {
+        (url, "application/vnd.apple.mpegurl")
     } else {
-        anyhow::bail!("no direct YouTube stream resolved")
+        let url = data
+            .pointer("/streamingData/dashManifestUrl")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())?;
+        (url, "application/dash+xml")
+    };
+    if url_has_n_challenge(url) {
+        return None;
     }
+    Some(DirectStream {
+        video_url: url.to_string(),
+        audio_url: None,
+        video_content_type: content_type.to_string(),
+        audio_content_type: None,
+        video_length: None,
+        audio_length: None,
+        user_agent: user_agent.to_string(),
+        passthrough: true,
+    })
+}
+
+fn has_manifest_url(data: &Value) -> bool {
+    data.pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|u| !u.is_empty())
+        || data
+            .pointer("/streamingData/dashManifestUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.is_empty())
+}
+
+fn response_is_live(data: &Value) -> bool {
+    data.pointer("/videoDetails/isLive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || data
+            .pointer("/microformat/playerMicroformatRenderer/liveBroadcastDetails/isLiveNow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+const MAX_PLAYER_POSTS_PER_RESOLVE: usize = 3;
+const PROFILE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(120);
+
+static PROFILE_COOLDOWNS: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<ClientKey, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+async fn profile_in_cooldown(key: ClientKey) -> bool {
+    let map =
+        PROFILE_COOLDOWNS.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let guard = map.lock().await;
+    guard
+        .get(&key)
+        .is_some_and(|until| *until > std::time::Instant::now())
+}
+
+async fn mark_profile_cooldown(key: ClientKey) {
+    let map =
+        PROFILE_COOLDOWNS.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().await;
+    guard.insert(key, std::time::Instant::now() + PROFILE_COOLDOWN);
+}
+
+async fn clear_profile_cooldown(key: ClientKey) {
+    let map =
+        PROFILE_COOLDOWNS.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().await;
+    guard.remove(&key);
+}
+
+fn error_priority(kind: ResolveErrorKind) -> u8 {
+    match kind {
+        ResolveErrorKind::RateLimited => 10,
+        ResolveErrorKind::BotCheck => 9,
+        ResolveErrorKind::LoginRequired => 8,
+        ResolveErrorKind::Captcha => 7,
+        ResolveErrorKind::AgeGate => 6,
+        ResolveErrorKind::Drm => 5,
+        ResolveErrorKind::NeedsJs => 4,
+        ResolveErrorKind::SabrOnly => 3,
+        ResolveErrorKind::Unplayable => 2,
+        ResolveErrorKind::NoFormats => 1,
+        ResolveErrorKind::ClientRejected => 1,
+        ResolveErrorKind::StaleSession => 0,
+        ResolveErrorKind::Transient => 0,
+    }
+}
+
+fn remember_error(best: &mut Option<ResolveError>, err: ResolveError) {
+    let replace = match best {
+        None => true,
+        Some(current) => error_priority(err.kind) > error_priority(current.kind),
+    };
+    if replace {
+        *best = Some(err);
+    }
+}
+
+async fn resolve_with_profile(
+    session: &mut PlayerSession,
+    video_id: &str,
+    quality: &str,
+    profile: &ClientProfile,
+) -> std::result::Result<DirectStream, ResolveError> {
+    let data = fetch_player_data(session, video_id, profile).await?;
+    if let Some(id) = data
+        .pointer("/videoDetails/videoId")
+        .and_then(Value::as_str)
+    {
+        if id != video_id {
+            return Err(ResolveError::new(
+                ResolveErrorKind::ClientRejected,
+                format!("YouTube returned player data for a different video: {id}"),
+            ));
+        }
+    }
+    if response_is_live(&data) {
+        if let Some(stream) = manifest_direct_stream(&data, profile.user_agent) {
+            return Ok(stream);
+        }
+        if has_manifest_url(&data) {
+            return Err(ResolveError::new(
+                ResolveErrorKind::NeedsJs,
+                "YouTube live manifest requires a JavaScript challenge solver",
+            ));
+        }
+        return Err(ResolveError::new(
+            ResolveErrorKind::NoFormats,
+            "YouTube live streams are not supported by direct playback yet",
+        ));
+    }
+    match parse_direct_stream(&data, quality, profile.user_agent) {
+        Ok(stream) => Ok(stream),
+        Err(err) if err.kind == ResolveErrorKind::NoFormats => {
+            if let Some(stream) = manifest_direct_stream(&data, profile.user_agent) {
+                Ok(stream)
+            } else if has_manifest_url(&data) {
+                Err(ResolveError::new(
+                    ResolveErrorKind::NeedsJs,
+                    "YouTube manifest requires a JavaScript challenge solver",
+                ))
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn resolve_direct_stream(
+    video_id: &str,
+    quality: &str,
+) -> std::result::Result<DirectStream, ResolveError> {
+    if video_id.is_empty() {
+        return Err(ResolveError::new(
+            ResolveErrorKind::ClientRejected,
+            "missing YouTube video id",
+        ));
+    }
+    let mut session = match cached_player_session(false).await {
+        Ok(session) => session,
+        Err(err) => {
+            return Err(ResolveError::new(
+                ResolveErrorKind::Transient,
+                format!("YouTube homepage request failed: {err}"),
+            ));
+        }
+    };
+    let mut best_error: Option<ResolveError> = None;
+    let mut posts = 0usize;
+    let mut session_refreshed = false;
+    let mut attempted = false;
+    for profile in DIRECT_PROFILES {
+        if posts >= MAX_PLAYER_POSTS_PER_RESOLVE {
+            break;
+        }
+        if profile_in_cooldown(profile.key).await {
+            continue;
+        }
+        attempted = true;
+        loop {
+            if posts >= MAX_PLAYER_POSTS_PER_RESOLVE {
+                break;
+            }
+            posts += 1;
+            let result = resolve_with_profile(&mut session, video_id, quality, profile).await;
+            persist_session_snapshot(&session).await;
+            match result {
+                Ok(stream) => {
+                    clear_profile_cooldown(profile.key).await;
+                    return Ok(stream);
+                }
+                Err(err)
+                    if err.kind == ResolveErrorKind::StaleSession
+                        && !session_refreshed
+                        && posts < MAX_PLAYER_POSTS_PER_RESOLVE =>
+                {
+                    session_refreshed = true;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    match cached_player_session(true).await {
+                        Ok(fresh) => {
+                            session = fresh;
+                            continue;
+                        }
+                        Err(refresh_err) => {
+                            remember_error(
+                                &mut best_error,
+                                ResolveError::new(
+                                    ResolveErrorKind::Transient,
+                                    format!("YouTube homepage refresh failed: {refresh_err}"),
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if err.kind == ResolveErrorKind::BotCheck {
+                        mark_profile_cooldown(profile.key).await;
+                    }
+                    let stop = matches!(
+                        err.kind,
+                        ResolveErrorKind::RateLimited
+                            | ResolveErrorKind::LoginRequired
+                            | ResolveErrorKind::AgeGate
+                            | ResolveErrorKind::Captcha
+                    );
+                    remember_error(&mut best_error, err);
+                    if stop {
+                        return Err(best_error.unwrap_or_else(|| {
+                            ResolveError::new(ResolveErrorKind::Unplayable, "playback failed")
+                        }));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !attempted {
+        return Err(ResolveError::new(
+            ResolveErrorKind::BotCheck,
+            "YouTube client profiles are cooling down after bot checks; try again shortly",
+        ));
+    }
+    Err(best_error.unwrap_or_else(|| {
+        ResolveError::new(
+            ResolveErrorKind::NoFormats,
+            "no direct YouTube stream resolved",
+        )
+    }))
 }
 
 async fn post(endpoint: &str, mut body: Value) -> Result<Value> {
-    body["context"] = client_context();
+    let session = cached_player_session(false).await.ok();
+    let mut client = json!({
+        "clientName": "WEB",
+        "clientVersion": CLIENT_VERSION,
+        "hl": "en",
+        "gl": "US",
+        "timeZone": "UTC",
+        "utcOffsetMinutes": 0,
+    });
+    if let Some(session) = session.as_ref() {
+        client["visitorData"] = json!(session.visitor_data);
+    }
+    body["context"] = json!({ "client": client });
     let url = format!("{}/{}?prettyPrint=false", INNERTUBE_BASE, endpoint);
-    let resp = http_client()
+    let mut req = http_client()
         .post(&url)
+        .header(reqwest::header::USER_AGENT, DIRECT_WEB_UA)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-us,en;q=0.5")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", CLIENT_VERSION)
+        .header("Origin", "https://www.youtube.com");
+    if let Some(session) = session.as_ref() {
+        req = req
+            .header("X-Goog-Visitor-Id", &session.visitor_data)
+            .header(reqwest::header::COOKIE, session.cookies.header_value());
+    }
+    let resp = req
         .json(&body)
         .send()
         .await
@@ -581,14 +1493,47 @@ fn collect_key<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
     }
 }
 
+fn continuation_token_from_command(command: &Value) -> Option<String> {
+    command
+        .get("token")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            command
+                .pointer("/innertubeCommand/continuationCommand/token")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
+}
+
 fn find_continuation(v: &Value) -> Option<String> {
-    let mut tokens = Vec::new();
-    collect_key(v, "continuationCommand", &mut tokens);
-    tokens
-        .first()
-        .and_then(|c| c.get("token"))
-        .and_then(|t| t.as_str())
-        .map(|s| s.to_string())
+    match v {
+        Value::Object(map) => {
+            for key in ["continuationItemRenderer", "continuationItemViewModel"] {
+                if let Some(item) = map.get(key) {
+                    let command = item.get("continuationCommand").or_else(|| {
+                        item.get("continuationEndpoint")
+                            .and_then(|e| e.get("continuationCommand"))
+                    });
+                    if let Some(token) = command.and_then(continuation_token_from_command) {
+                        return Some(token);
+                    }
+                }
+            }
+            if let Some(command) = map.get("continuationCommand") {
+                if let Some(token) = continuation_token_from_command(command) {
+                    return Some(token);
+                }
+            }
+            for val in map.values() {
+                if let Some(token) = find_continuation(val) {
+                    return Some(token);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_continuation),
+        _ => None,
+    }
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -1133,7 +2078,7 @@ fn save_browse_id_cache(map: &std::collections::HashMap<String, String>) {
         std::fs::create_dir_all(parent).ok();
     }
     if let Ok(json) = serde_json::to_string(map) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(&path, &json);
     }
 }
 
@@ -1217,10 +2162,20 @@ pub async fn channel_tab_videos(
         anyhow::bail!("innertube channel tab returned no videos");
     }
     let mut videos = resp_videos;
+    let tab_url = format!(
+        "{}/{}",
+        channel_url.trim_end_matches('/'),
+        match tab {
+            ChannelTab::Videos => "videos",
+            ChannelTab::Shorts => "shorts",
+            ChannelTab::Streams => "streams",
+        }
+    );
     for v in &mut videos {
         if v.channel_url.is_empty() {
             v.channel_url = channel_url.trim_end_matches('/').to_string();
         }
+        v.playlist_url = Some(tab_url.clone());
     }
     Ok(videos)
 }
@@ -1641,6 +2596,49 @@ mod tests {
     fn continuation_token_found() {
         let v = json!({"x": {"continuationCommand": {"token": "tok"}}});
         assert_eq!(find_continuation(&v).as_deref(), Some("tok"));
+
+        let nested = json!({"items": [{"continuationItemViewModel": {
+            "continuationCommand": {"innertubeCommand": {"continuationCommand": {"token": "nested"}}}
+        }}]});
+        assert_eq!(find_continuation(&nested).as_deref(), Some("nested"));
+    }
+
+    #[test]
+    fn direct_stream_skips_drc_and_voice_boost_audio() {
+        let data = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {"mimeType": "video/mp4", "url": "https://v", "width": 1920, "height": 1080, "bitrate": 1000},
+                {"mimeType": "audio/webm", "url": "https://a-normal", "bitrate": 144306},
+                {"mimeType": "audio/webm", "url": "https://a-drc", "bitrate": 144327, "isDrc": true},
+                {"mimeType": "audio/mp4", "url": "https://a-vb", "bitrate": 131018, "isVb": true}
+            ]}
+        });
+        let stream = parse_direct_stream(&data, "1080", "ua").unwrap();
+        assert_eq!(stream.audio_url.as_deref(), Some("https://a-normal"));
+    }
+
+    #[test]
+    fn direct_stream_supports_muxed_fallback_and_vertical_cap() {
+        let muxed = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"formats": [
+                {"mimeType": "video/mp4; codecs=\"avc1, mp4a\"", "url": "https://muxed", "width": 640, "height": 360, "bitrate": 500}
+            ]}
+        });
+        let stream = parse_direct_stream(&muxed, "360", "ua").unwrap();
+        assert_eq!(stream.video_url, "https://muxed");
+        assert!(stream.audio_url.is_none());
+
+        let vertical = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {"mimeType": "video/mp4", "url": "https://vertical", "width": 1080, "height": 1920, "bitrate": 1000},
+                {"mimeType": "audio/mp4", "url": "https://a", "bitrate": 1000}
+            ]}
+        });
+        let stream = parse_direct_stream(&vertical, "1080", "ua").unwrap();
+        assert_eq!(stream.video_url, "https://vertical");
     }
 
     fn lockup(content_type: &str) -> Value {
@@ -1766,6 +2764,156 @@ mod tests {
             "viewCountText": {"simpleText": "1,234 views"}
         });
         assert!(!renderer_is_live(&vod));
+    }
+
+    #[test]
+    fn cookie_jar_seeds_defaults_and_handles_attributes() {
+        let mut jar = CookieJar::seed_defaults();
+        let header = jar.header_value();
+        assert!(header.contains("PREF=hl=en&tz=UTC"));
+        assert!(header.contains("SOCS=CAI"));
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            "set-cookie",
+            reqwest::header::HeaderValue::from_static(
+                "VISITOR_INFO1_LIVE=abc; Path=/; Max-Age=3600",
+            ),
+        );
+        headers.append(
+            "set-cookie",
+            reqwest::header::HeaderValue::from_static("__Secure-YEC=; Path=/; Max-Age=0"),
+        );
+        headers.append(
+            "set-cookie",
+            reqwest::header::HeaderValue::from_static("OLD=1; Max-Age=0"),
+        );
+        jar.merge_headers(&headers);
+        let header = jar.header_value();
+        assert!(header.contains("VISITOR_INFO1_LIVE=abc"));
+        assert!(!header.contains("__Secure-YEC"));
+        assert!(!header.contains("OLD="));
+    }
+
+    #[test]
+    fn ytdlp_native_player_request_matches_reference_shape() {
+        let session = PlayerSession {
+            api_key: "key".into(),
+            visitor_data: "visitor".into(),
+            cookies: CookieJar::seed_defaults(),
+        };
+        let url = player_request_url(&VISIONOS_YTDLP, &session, "vid12345678");
+        assert_eq!(
+            url,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        );
+        let body = player_request_body(&VISIONOS_YTDLP, &session, "vid12345678");
+        assert_eq!(body["videoId"], "vid12345678");
+        assert!(body.get("cpn").is_none());
+        assert!(body.get("context").unwrap().get("user").is_none());
+        let client = &body["context"]["client"];
+        assert_eq!(client["clientName"], "VISIONOS");
+        assert_eq!(client["timeZone"], "UTC");
+        assert_eq!(client["utcOffsetMinutes"], 0);
+        assert!(client.get("gl").is_none());
+        assert!(client.get("visitorData").is_none());
+        let playback = &body["playbackContext"]["contentPlaybackContext"];
+        assert_eq!(playback["html5Preference"], "HTML5_PREF_WANTS");
+        assert!(playback.get("signatureTimestamp").is_none());
+        assert!(playback.get("referer").is_none());
+    }
+
+    #[test]
+    fn grayjay_visionos_request_has_body_visitor_and_cpn() {
+        let session = PlayerSession {
+            api_key: "key".into(),
+            visitor_data: "visitor".into(),
+            cookies: CookieJar::seed_defaults(),
+        };
+        let url = player_request_url(&VISIONOS_GRAYJAY, &session, "vid12345678");
+        assert!(url.contains("key=key"));
+        assert!(url.contains("id=vid12345678"));
+        assert!(url.contains("t="));
+        let body = player_request_body(&VISIONOS_GRAYJAY, &session, "vid12345678");
+        assert!(body.get("cpn").is_some());
+        assert!(body.get("playbackContext").is_none());
+        let client = &body["context"]["client"];
+        assert_eq!(client["clientVersion"], "1.04");
+        assert_eq!(client["visitorData"], "visitor");
+        assert_eq!(client["gl"], "US");
+        assert_eq!(body["context"]["user"]["lockedSafetyMode"], false);
+    }
+
+    #[test]
+    fn parse_classifies_js_sabr_drm_and_error_screens() {
+        let video = json!({"mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://x/v?n=challenge", "height": 1080});
+        let audio = json!({"mimeType": "audio/webm; codecs=\"opus\"", "url": "https://x/a?n=challenge", "bitrate": 100});
+        let data = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [video, audio]}
+        });
+        assert_eq!(
+            parse_direct_stream(&data, "1080", "ua").unwrap_err().kind,
+            ResolveErrorKind::NeedsJs
+        );
+
+        let sabr = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://x/abr",
+                "adaptiveFormats": [{"mimeType": "video/mp4", "bitrate": 100}]
+            }
+        });
+        assert_eq!(
+            parse_direct_stream(&sabr, "1080", "ua").unwrap_err().kind,
+            ResolveErrorKind::SabrOnly
+        );
+
+        let drm = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"formats": [{"mimeType": "video/mp4", "drmFamilies": ["widevine"]}]}
+        });
+        assert_eq!(
+            parse_direct_stream(&drm, "1080", "ua").unwrap_err().kind,
+            ResolveErrorKind::Drm
+        );
+
+        let error_screen = json!({
+            "playabilityStatus": {
+                "status": "ERROR",
+                "errorScreen": {
+                    "playerErrorMessageRenderer": {
+                        "reason": {"simpleText": "Sign in to confirm you\u{2019}re not a bot"}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_direct_stream(&error_screen, "1080", "ua")
+                .unwrap_err()
+                .kind,
+            ResolveErrorKind::BotCheck
+        );
+
+        let captcha = json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "playerCaptchaViewModel": {"captcha": "x"}
+            }
+        });
+        assert_eq!(
+            parse_direct_stream(&captcha, "1080", "ua")
+                .unwrap_err()
+                .kind,
+            ResolveErrorKind::Captcha
+        );
+
+        let rate = json!({
+            "playabilityStatus": {"status": "UNPLAYABLE", "reason": "This content isn't available, try again later"}
+        });
+        assert_eq!(
+            parse_direct_stream(&rate, "1080", "ua").unwrap_err().kind,
+            ResolveErrorKind::RateLimited
+        );
     }
 
     #[test]

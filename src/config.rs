@@ -40,7 +40,7 @@ impl Default for YoutubeConfig {
             pretty_print: true,
             watch_progress: true,
             sponsorblock: String::new(),
-            ytdlp_client: crate::player::YTDLP_CLIENTS.to_string(),
+            ytdlp_client: String::new(),
             show_shorts: false,
             check_updates: true,
             splash_screen: true,
@@ -519,7 +519,7 @@ pub fn save_peertube_instance(instance: &str) -> Result<()> {
     }
     let mut content = out.join("\n");
     content.push('\n');
-    std::fs::write(path, content)?;
+    crate::state_store::atomic_write_string(&path, &content)?;
     Ok(())
 }
 
@@ -545,9 +545,9 @@ pub fn load_keybindings() -> Keybindings {
 
 pub fn load_config() -> Result<Config> {
     Ok(Config {
-        youtube: load_youtube_config()?,
-        twitch: load_twitch_config()?,
-        kick: load_kick_config()?,
+        youtube: load_youtube_config().unwrap_or_default(),
+        twitch: load_twitch_config().unwrap_or_default(),
+        kick: load_kick_config().unwrap_or_default(),
         peertube: load_peertube_config().unwrap_or_default(),
         keys: load_keybindings(),
         platforms: load_platforms(),
@@ -630,7 +630,7 @@ pub fn write_default_youtube_config() -> Result<()> {
         MenuPlatform::all_keys(),
         MenuPlatform::all_keys(),
     );
-    std::fs::write(path, content)?;
+    crate::state_store::atomic_write_string(&path, &content)?;
     Ok(())
 }
 
@@ -651,7 +651,7 @@ pub fn write_default_twitch_config() -> Result<()> {
          # CLIENT_ID=\"{}\"\n",
         editor, DEFAULT_TWITCH_CLIENT_ID
     );
-    std::fs::write(path, content)?;
+    crate::state_store::atomic_write_string(&path, &content)?;
     Ok(())
 }
 
@@ -672,7 +672,7 @@ pub fn write_default_kick_config() -> Result<()> {
          # USER_AGENT=\"{}\"\n",
         editor, DEFAULT_KICK_UA
     );
-    std::fs::write(path, content)?;
+    crate::state_store::atomic_write_string(&path, &content)?;
     Ok(())
 }
 

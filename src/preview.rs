@@ -196,7 +196,65 @@ const CACHE_EXT: &str = "png";
 const MAX_STORED_EDGE: u32 = 640;
 
 fn cache_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
-    dir.join(format!("{}.{}", key, CACHE_EXT))
+    let safe: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    let safe = if safe.is_empty() {
+        "preview".to_string()
+    } else {
+        safe
+    };
+    dir.join(format!("{}.{}", safe, CACHE_EXT))
+}
+
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn private_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let seg = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+fn allowed_thumbnail_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !private_host(host)
 }
 
 fn is_png(bytes: &[u8]) -> bool {
@@ -350,15 +408,34 @@ fn cached_thumbnail_is_real(path: &std::path::Path) -> bool {
 }
 
 async fn download_image(url: &str, dest: &std::path::Path) -> bool {
-    let Ok(resp) = crate::innertube::http_client().get(url).send().await else {
+    if !allowed_thumbnail_url(url) {
+        return false;
+    }
+    let Ok(mut resp) = crate::innertube::http_client().get(url).send().await else {
         return false;
     };
     if !resp.status().is_success() {
         return false;
     }
-    let Ok(bytes) = resp.bytes().await else {
+    if resp
+        .content_length()
+        .is_some_and(|len| len as usize > MAX_IMAGE_BYTES)
+    {
         return false;
-    };
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                    return false;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
     let Some((w, h)) = image_dims(&bytes) else {
         return false;
     };

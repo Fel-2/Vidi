@@ -177,13 +177,10 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
         }
 
         AppEvent::ChatError(e) => {
-            {
-                if let Screen::TwitchChat(ref mut cs) = app.current_screen_mut() {
-                    cs.connected = false;
-                    cs.status = format!("Error: {}", e);
-                }
+            if let Screen::TwitchChat(ref mut cs) = app.current_screen_mut() {
+                cs.connected = false;
+                cs.status = format!("Error: {e}");
             }
-            app.set_error(e);
         }
 
         AppEvent::Error(e) => {
@@ -192,10 +189,12 @@ pub fn handle_app_event(app: &mut App, event: AppEvent) {
         }
 
         AppEvent::StatusMessage(msg) => {
+            app.loading = None;
             app.set_info(msg);
         }
 
         AppEvent::DownloadStarted(msg) => {
+            app.loading = None;
             app.set_info(msg);
         }
 
@@ -390,6 +389,9 @@ fn apply_keybindings(key: event::KeyEvent, kb: &config::Keybindings) -> event::K
 }
 
 pub async fn handle_key(app: &mut App, mut key: event::KeyEvent) {
+    if key.kind == event::KeyEventKind::Release {
+        return;
+    }
     if app.splash_active() {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             app.should_quit = true;
@@ -538,16 +540,32 @@ pub(crate) fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
             .stderr(Stdio::null())
             .spawn();
         let Ok(mut child) = child else { continue };
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).ok();
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).is_ok()
+        } else {
+            false
+        };
+        if write_ok {
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        child.wait().ok();
-        return Ok(());
     }
     anyhow::bail!("no clipboard tool found (install wl-clipboard, xclip or xsel)")
 }
 
 pub(crate) fn open_url_in_browser(url: &str) {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return;
+    }
     #[cfg(target_os = "linux")]
     let cmd = "xdg-open";
     #[cfg(target_os = "macos")]
@@ -557,5 +575,5 @@ pub(crate) fn open_url_in_browser(url: &str) {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let cmd = "xdg-open";
 
-    tokio::process::Command::new(cmd).arg(url).spawn().ok();
+    let _ = crate::player::spawn_detached(&[cmd, url]);
 }

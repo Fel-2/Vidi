@@ -18,19 +18,35 @@ pub fn progress_file() -> PathBuf {
 }
 
 pub fn load_progress() -> HashMap<String, ProgressEntry> {
-    std::fs::read_to_string(progress_file())
-        .ok()
-        .and_then(|c| serde_json::from_str(&c).ok())
-        .unwrap_or_default()
+    let path = progress_file();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(&content) else {
+        crate::state_store::preserve_corrupt_json(&path);
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for (key, value) in entries {
+        let Ok(entry) = serde_json::from_value::<ProgressEntry>(value) else {
+            continue;
+        };
+        if !entry.position.is_finite()
+            || !entry.duration.is_finite()
+            || entry.position < 0.0
+            || entry.duration < 0.0
+        {
+            continue;
+        }
+        map.insert(key, entry);
+    }
+    map
 }
 
 fn save_progress(map: &HashMap<String, ProgressEntry>) {
     let path = progress_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
     if let Ok(json) = serde_json::to_string(map) {
-        std::fs::write(path, json).ok();
+        let _ = crate::state_store::atomic_write_string(&path, &json);
     }
 }
 
@@ -42,8 +58,24 @@ fn now_unix() -> u64 {
 }
 
 pub fn update_entry(video_id: &str, position: f64, duration: f64) {
+    if video_id.is_empty()
+        || !position.is_finite()
+        || !duration.is_finite()
+        || position < 0.0
+        || duration <= 0.0
+    {
+        return;
+    }
+    let path = progress_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _lock = match crate::state_store::state_lock(&path) {
+        Ok(lock) => lock,
+        Err(_) => return,
+    };
     let mut map = load_progress();
-    let finished = duration > 0.0 && position / duration >= FINISHED_FRACTION;
+    let finished = position / duration >= FINISHED_FRACTION;
     if finished {
         map.remove(video_id);
     } else {
@@ -70,21 +102,35 @@ pub fn update_entry(video_id: &str, position: f64, duration: f64) {
 pub fn resume_position(video_id: &str) -> Option<f64> {
     let map = load_progress();
     let entry = map.get(video_id)?;
-    if entry.position < MIN_RESUME_SECS {
+    if !entry.position.is_finite() || !entry.duration.is_finite() {
         return None;
     }
-    if entry.duration > 0.0 && entry.position / entry.duration >= FINISHED_FRACTION {
+    if entry.position < MIN_RESUME_SECS || entry.duration <= 0.0 {
+        return None;
+    }
+    if entry.position / entry.duration >= FINISHED_FRACTION {
         return None;
     }
     Some(entry.position)
 }
 
 pub fn socket_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static COUNTER: OnceLock<AtomicU64> = OnceLock::new();
+    let n = COUNTER
+        .get_or_init(|| AtomicU64::new(1))
+        .fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    crate::config::youtube_cache_dir().join(format!("mpv-{}-{}.sock", std::process::id(), nanos))
+    crate::config::youtube_cache_dir().join(format!(
+        "mpv-{}-{}-{}.sock",
+        std::process::id(),
+        nanos,
+        n
+    ))
 }
 
 pub fn mpv_ipc_args(socket: &std::path::Path) -> Vec<String> {
@@ -137,17 +183,39 @@ pub fn spawn_ipc_session(
     std::sync::Arc<std::sync::Mutex<PlaybackState>>,
     tokio::sync::mpsc::UnboundedSender<String>,
 ) {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
+    type SessionEntry = (
+        Weak<Mutex<PlaybackState>>,
+        tokio::sync::mpsc::UnboundedSender<String>,
+    );
+    static IPC_SESSIONS: OnceLock<Mutex<HashMap<PathBuf, SessionEntry>>> = OnceLock::new();
+    let sessions = IPC_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = sessions.lock() {
+        if let Some((weak, tx)) = map.get(&socket) {
+            if let Some(state) = weak.upgrade() {
+                let active = state.lock().map(|st| !st.finished).unwrap_or(false);
+                if active {
+                    return (state, tx.clone());
+                }
+            }
+        }
+    }
+
     let state = std::sync::Arc::new(std::sync::Mutex::new(PlaybackState::default()));
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Ok(mut map) = sessions.lock() {
+        map.insert(socket.clone(), (Arc::downgrade(&state), cmd_tx.clone()));
+    }
     let task_state = state.clone();
+    let task_socket = socket.clone();
     tokio::spawn(async move {
         let mut stream = None;
         for _ in 0..30 {
-            match UnixStream::connect(&socket).await {
+            match UnixStream::connect(&task_socket).await {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -157,7 +225,10 @@ pub fn spawn_ipc_session(
         }
         let Some(stream) = stream else {
             task_state.lock().unwrap().finished = true;
-            let _ = std::fs::remove_file(&socket);
+            let _ = std::fs::remove_file(&task_socket);
+            if let Ok(mut map) = sessions.lock() {
+                map.remove(&task_socket);
+            }
             return;
         };
         task_state.lock().unwrap().connected = true;
@@ -223,7 +294,10 @@ pub fn spawn_ipc_session(
             st.connected = false;
             st.finished = true;
         }
-        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_file(&task_socket);
+        if let Ok(mut map) = sessions.lock() {
+            map.remove(&task_socket);
+        }
     });
     (state, cmd_tx)
 }
@@ -252,8 +326,8 @@ pub async fn track(socket: PathBuf, video_id: String) {
             let st = state.lock().unwrap();
             (st.position, st.duration, st.finished)
         };
-        if let Some(p) = position {
-            update_entry(&video_id, p, duration.unwrap_or(0.0));
+        if let (Some(p), Some(d)) = (position, duration) {
+            update_entry(&video_id, p, d);
         }
         if finished {
             break;

@@ -2,6 +2,7 @@ mod anim;
 mod app;
 mod chat;
 mod config;
+mod download;
 mod events;
 mod innertube;
 mod kick;
@@ -10,6 +11,8 @@ mod peertube;
 mod player;
 mod preview;
 mod progress;
+mod sponsorblock;
+mod state_store;
 mod stream_proxy;
 mod subs_import;
 mod twitch;
@@ -19,15 +22,53 @@ mod youtube;
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+    event::{self, EnableMouseCapture, Event},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{enable_raw_mode, EnterAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::stdout;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use app::App;
+
+static MAIN_THREAD_ID: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        player::restore_terminal();
+    }
+}
+
+#[cfg(unix)]
+fn install_signal_cleanup() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        return;
+    };
+    let Ok(mut int) = signal(SignalKind::interrupt()) else {
+        return;
+    };
+    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            _ = term.recv() => 143,
+            _ = int.recv() => 130,
+            _ = hup.recv() => 129,
+        };
+        player::terminate_active_children();
+        player::restore_terminal();
+        std::process::exit(code);
+    });
+}
+
+#[cfg(not(unix))]
+fn install_signal_cleanup() {}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -71,18 +112,23 @@ async fn main() -> Result<()> {
 
     let cfg = config::load_config().unwrap_or_default();
 
-    check_dependencies(&cfg);
+    check_dependencies(&cfg).await;
 
+    let _ = MAIN_THREAD_ID.set(std::thread::current().id());
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        if MAIN_THREAD_ID.get() == Some(&std::thread::current().id()) {
+            player::terminate_active_children();
+            player::restore_terminal();
+        }
         default_panic(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let _terminal_guard = TerminalGuard;
+    install_signal_cleanup();
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -94,19 +140,15 @@ async fn main() -> Result<()> {
         app.saved_ids.insert(v.id.clone());
     }
 
-    let recent = youtube::load_recent();
-    for v in &recent.entries {
-        app.watched_ids.insert(v.id.clone());
-    }
-
     {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
             loop {
-                let dir = config::youtube_preview_cache_dir();
+                let cache_root = config::youtube_cache_dir();
+                let preview_dir = config::youtube_preview_cache_dir();
                 let _ = tokio::task::spawn_blocking(move || {
-                    preview::prune_thumbnail_cache(&dir);
-                    player::prune_stale_mpv_files(&dir);
+                    preview::prune_thumbnail_cache(&preview_dir);
+                    player::prune_stale_mpv_files(&cache_root);
                 })
                 .await;
                 ticker.tick().await;
@@ -134,14 +176,8 @@ async fn main() -> Result<()> {
     });
 
     let result = run_app(&mut terminal, &mut app, deep_link).await;
-
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    drop(terminal);
+    drop(_terminal_guard);
 
     if let Err(e) = result {
         eprintln!("Error: {}", e);
@@ -154,20 +190,41 @@ fn binary_exists(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
+    std::env::split_paths(&paths).any(|dir| {
+        let path = dir.join(bin);
+        let Ok(md) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !md.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            md.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
 }
 
-fn check_yt_dlp_version() {
+async fn check_yt_dlp_version() {
     if !binary_exists("yt-dlp") {
         return;
     }
-    let Ok(output) = std::process::Command::new("yt-dlp")
-        .arg("--version")
-        .output()
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.arg("--version");
+    let Ok((status, stdout, _)) =
+        player::run_command_with_timeout(cmd, Duration::from_secs(3)).await
     else {
         return;
     };
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
+    if !status.success() {
+        return;
+    }
+    let Ok(stdout) = String::from_utf8(stdout) else {
         return;
     };
     let Some(version) = player::parse_ytdlp_version(&stdout) else {
@@ -188,7 +245,7 @@ fn check_yt_dlp_version() {
     );
 }
 
-fn check_dependencies(cfg: &config::Config) {
+async fn check_dependencies(cfg: &config::Config) {
     use config::MenuPlatform;
     let mut checks: Vec<(&str, &str)> = vec![(
         "yt-dlp",
@@ -205,6 +262,7 @@ fn check_dependencies(cfg: &config::Config) {
         .unwrap_or("mpv");
     if cfg.platform_enabled(MenuPlatform::Youtube) {
         checks.push((player, "video playback (PLAYER in vidi.conf)"));
+        checks.push(("ffmpeg", "YouTube video and audio downloads"));
     }
     let twitch_player = cfg.twitch.player.split_whitespace().next().unwrap_or("mpv");
     if cfg.platform_enabled(MenuPlatform::Twitch) && twitch_player != player {
@@ -223,7 +281,7 @@ fn check_dependencies(cfg: &config::Config) {
         .filter(|(bin, _)| !binary_exists(bin))
         .collect();
 
-    check_yt_dlp_version();
+    check_yt_dlp_version().await;
 
     if missing.is_empty() {
         return;
@@ -247,41 +305,60 @@ async fn run_app(
         app.dismiss_splash();
         events::play_video_directly(app, &video).await;
     }
+    let mut dirty = true;
     loop {
         if player::take_tui_suspended() {
             terminal.clear()?;
             app.kitty_displayed = None;
+            dirty = true;
         }
 
-        let draw_start = std::time::Instant::now();
-        terminal.draw(|f| ui::render(f, app))?;
-        let draw_slow = draw_start.elapsed() > Duration::from_millis(150);
-        preview::kitty_update_display(app);
+        if dirty {
+            terminal.draw(|f| ui::render(f, app))?;
+            preview::kitty_update_display(app);
+            dirty = false;
+        }
 
-        let was_loading = app.loading.is_some();
         while let Ok(ev) = app.rx.try_recv() {
             events::handle_app_event(app, ev);
+            dirty = true;
         }
-        let loading_just_cleared = was_loading && app.loading.is_none();
 
         if app.should_quit {
             break;
         }
 
-        if loading_just_cleared || draw_slow {
-            while event::poll(Duration::ZERO)? {
-                let _ = event::read();
-            }
-        } else if event::poll(Duration::from_millis(if app.splash_active() {
-            40
+        let splash = app.splash_active();
+        let loading = app.loading.is_some();
+        let timeout = if splash {
+            Duration::from_millis(40)
+        } else if loading {
+            Duration::from_millis(80)
         } else {
-            100
-        }))? {
+            Duration::from_millis(200)
+        };
+        if event::poll(timeout)? {
             match event::read()? {
-                Event::Key(key) => events::handle_key(app, key).await,
-                Event::Mouse(m) => events::handle_mouse(app, m).await,
+                Event::Key(key) => {
+                    if key.kind != event::KeyEventKind::Release {
+                        events::handle_key(app, key).await;
+                    }
+                    dirty = true;
+                }
+                Event::Mouse(m) => {
+                    events::handle_mouse(app, m).await;
+                    dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    terminal.clear()?;
+                    app.kitty_displayed = None;
+                    dirty = true;
+                }
                 _ => {}
             }
+        }
+        if splash || loading {
+            dirty = true;
         }
 
         if app.should_quit {

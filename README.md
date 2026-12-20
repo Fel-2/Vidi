@@ -192,29 +192,40 @@ log output. (Editors opened from vidi suspend the TUI either way.)
 
 ## Playback and downloads
 
-vidi hands the video URL to `mpv`, which asks `yt-dlp` to work out the actual
-stream URLs. That means playback depends on what yt-dlp decides to ask YouTube
-for — and yt-dlp's own defaults change from release to release without warning,
-so a new default can break playback for everyone running vidi.
+For YouTube, vidi first resolves media URLs directly through YouTube's
+InnerTube API — no cookies, browser, or JavaScript runtime. Direct playback
+chooses the highest-resolution format under `VIDEO_QUALITY` (then highest fps
+and bitrate), prefers the original/default audio track, and streams video and
+audio through a localhost Range proxy that fetches 1 MiB chunks concurrently
+to avoid YouTube's per-connection CDN throttling. Play All, the queue,
+downloads (ffmpeg muxing), live HLS manifests, and SponsorBlock chapter
+marking use the same direct path when possible.
 
-To keep that decision ours, vidi pins the YouTube player clients it asks for:
+If direct resolution or playback fails, vidi falls back to `yt-dlp` (pinned
+via `YTDLP_CLIENT` below) and shows both errors if the fallback also fails.
+yt-dlp remains required for metadata/non-YouTube cases and for downloads with
+SponsorBlock cutting.
+
+When using the yt-dlp fallback path, vidi pins the YouTube player clients it
+asks for:
 
 ```
 YTDLP_CLIENT: visionos,web
 ```
 
 `visionos` leads because it is the one client that needs neither a PO token nor
-a JavaScript runtime — no cookies, no browser, nothing to keep in sync. `web` is
-a fallback. vidi sets this explicitly on every yt-dlp invocation it makes, so it
-takes precedence over both yt-dlp's defaults *and* any `~/.config/yt-dlp/config`
-you have. Override `YTDLP_CLIENT` if YouTube starts refusing the defaults; the
-extractor argument accepts the usual yt-dlp client names.
+a JavaScript runtime. `web` is a fallback. vidi sets this explicitly on every
+yt-dlp invocation it makes, so it takes precedence over both yt-dlp's defaults
+*and* any `~/.config/yt-dlp/config` you have. Override `YTDLP_CLIENT` if
+YouTube starts refusing the defaults; the extractor argument accepts the usual
+yt-dlp client names.
 
-This needs yt-dlp **2026.08.19 or newer**, the first release that knows the
-`visionos` client; older builds ignore clients they don't recognise and fall
+The fallback needs yt-dlp **2026.08.19 or newer**, the first release that knows
+the `visionos` client; older builds ignore clients they don't recognise and fall
 back to their own defaults (vidi warns at startup when it sees that).
 
-Downloads pin the same clients, so they don't drift either.
+Downloads without SponsorBlock configured use direct streams (via `ffmpeg`),
+with yt-dlp as fallback for unsupported cases.
 
 ## Keybindings
 
@@ -275,9 +286,11 @@ Retrying is safe here — the 403 comes from the media servers, not from YouTube
 API, so it is not a rate limit or a bot check and does not count against you.
 
 One exception: vidi deliberately does **not** retry "Sign in to confirm you're
-not a bot", "Video unavailable", or geo/membership refusals. Those are permanent
-for that request, and hammering the bot check can get your IP flagged for real.
-If you see one of those, the video itself is the problem.
+not a bot", "Video unavailable", or geo/membership refusals in a tight loop.
+Those refusals can depend on the client profile, session, video, and IP rather
+than being permanent for the video; hammering the bot check can get your IP
+flagged. If a video still won't play after vidi's bounded client attempts, try
+again later or open it in a browser.
 
 ## License
 

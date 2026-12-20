@@ -25,21 +25,19 @@ async fn attempt_watch(
     resume: Option<f64>,
 ) -> Result<(std::process::ExitStatus, String)> {
     let log = player::log_path();
-    if let Some(parent) = log.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
+    let _ = crate::state_store::ensure_private_file(&log);
     let mut args = player::mpv_watch_args(&video.url, &video.title, quality, clients);
-    args.extend(player::mpv_sponsorblock_args(
-        &app.config.youtube.sponsorblock,
-        &video.url,
-    ));
-    args.push(format!("--log-file={}", log.display()));
+    player::extend_mpv_options(
+        &mut args,
+        player::mpv_sponsorblock_args(&app.config.youtube.sponsorblock, &video.url),
+    );
+    player::push_mpv_option(&mut args, format!("--log-file={}", log.display()));
     if let Some(start) = resume {
-        args.push(format!("--start={}", start as u64));
+        player::push_mpv_option(&mut args, format!("--start={}", start as u64));
     }
     if app.config.youtube.watch_progress && !video.id.is_empty() {
         let socket = crate::progress::socket_path();
-        args.extend(crate::progress::mpv_ipc_args(&socket));
+        player::extend_mpv_options(&mut args, crate::progress::mpv_ipc_args(&socket));
         tokio::spawn(crate::progress::track(socket, video.id.clone()));
     }
     let animated = app.config.youtube.playback_animation;
@@ -55,41 +53,116 @@ async fn attempt_watch_direct(
     video: &Video,
     stream: &crate::innertube::DirectStream,
     resume: Option<f64>,
-) -> Result<(std::process::ExitStatus, String)> {
+) -> Result<(bool, String)> {
     let log = player::log_path();
-    if let Some(parent) = log.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+    let _ = crate::state_store::ensure_private_file(&log);
+    let video_id =
+        youtube::video_id_from_arg(&video.id).or_else(|| youtube::video_id_from_arg(&video.url));
+    crate::stream_proxy::clear_proxy_fatal();
+    let sponsorblock_config = app.config.youtube.sponsorblock.clone();
+    let sponsorblock_future = async {
+        match video_id.clone() {
+            Some(id) => crate::sponsorblock::fetch_segments(&id, &sponsorblock_config).await,
+            None => Vec::new(),
+        }
+    };
+    let refresh_id = video_id.clone().unwrap_or_default();
+    let quality = app.config.youtube.video_quality.clone();
+    let (proxy_result, sponsor_segments) = if stream.passthrough {
+        let segments = sponsorblock_future.await;
+        (Ok(None), segments)
+    } else {
+        let (proxy, segments) = tokio::join!(
+            crate::stream_proxy::StreamProxy::start_refresh(stream, &refresh_id, &quality),
+            sponsorblock_future
+        );
+        (proxy.map(Some), segments)
+    };
+    let proxy = proxy_result?;
+    let mut args = match proxy.as_ref() {
+        Some(proxy) => player::mpv_direct_watch_args(
+            &proxy.video_url,
+            proxy.audio_url.as_deref(),
+            &video.title,
+        ),
+        None => {
+            let mut args = player::mpv_direct_watch_args(&stream.video_url, None, &video.title);
+            if !stream.user_agent.is_empty() {
+                player::push_mpv_option(&mut args, format!("--user-agent={}", stream.user_agent));
+            }
+            args
+        }
+    };
+    let mut chapters_path = None;
+    if !sponsor_segments.is_empty() {
+        let path = log.with_extension("chapters");
+        let metadata = crate::sponsorblock::chapters_metadata(&sponsor_segments);
+        let _ = crate::state_store::ensure_private_file(&path);
+        if tokio::fs::write(&path, metadata).await.is_ok() {
+            player::push_mpv_option(&mut args, format!("--chapters-file={}", path.display()));
+            chapters_path = Some(path);
+        }
     }
-    let proxy = crate::stream_proxy::StreamProxy::start(stream).await?;
-    let mut args =
-        player::mpv_direct_watch_args(&proxy.video_url, proxy.audio_url.as_deref(), &video.title);
-    args.push(format!("--log-file={}", log.display()));
+    player::push_mpv_option(&mut args, format!("--log-file={}", log.display()));
     if let Some(start) = resume {
-        args.push(format!("--start={}", start as u64));
+        player::push_mpv_option(&mut args, format!("--start={}", start as u64));
     }
     if app.config.youtube.watch_progress && !video.id.is_empty() {
         let socket = crate::progress::socket_path();
-        args.extend(crate::progress::mpv_ipc_args(&socket));
+        player::extend_mpv_options(&mut args, crate::progress::mpv_ipc_args(&socket));
         tokio::spawn(crate::progress::track(socket, video.id.clone()));
     }
     let animated = app.config.youtube.playback_animation;
     let status =
         player::launch_player_status_watched(args, &video.title, animated, Some(&log)).await;
     drop(proxy);
-    let log_text = tokio::fs::read_to_string(&log).await.unwrap_or_default();
+    if let Some(path) = &chapters_path {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    let log_read = tokio::fs::read_to_string(&log).await;
+    let log_ok = log_read.is_ok();
+    let mut log_text = log_read.unwrap_or_default();
+    if let Some(proxy_err) = crate::stream_proxy::take_last_error() {
+        log_text.push_str(&format!("\n[proxy] {proxy_err}\n"));
+    }
+    let preserve = crate::config::youtube_cache_dir().join("mpv-last-playback.log");
+    if log_ok {
+        let _ = crate::state_store::ensure_private_file(&preserve);
+        let lines: Vec<&str> = log_text.lines().collect();
+        let tail = lines
+            .iter()
+            .rev()
+            .take(400)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = tokio::fs::write(&preserve, tail).await;
+    }
     let _ = tokio::fs::remove_file(&log).await;
-    Ok((status?, log_text))
+    let status = status?;
+    let mut success = status.success();
+    if success && log_ok && stream.audio_url.is_some() && !log_text.contains("][cplayer] ● Audio")
+    {
+        success = false;
+        log_text.push_str("\n[e][cplayer] Failed to open audio stream\n");
+    }
+    Ok((success, log_text))
 }
 
 async fn watch_video(app: &mut App, video: &Video, quality: &str) {
-    let resume = if app.config.youtube.watch_progress && !video.id.is_empty() {
+    player::reset_playback_stopped();
+    let mut resume = if app.config.youtube.watch_progress && !video.id.is_empty() {
         crate::progress::resume_position(&video.id)
     } else {
         None
     };
 
     let mut last_failure: Option<(bool, String)> = None;
-    let mut direct_used = false;
+    let mut direct_error: Option<String> = None;
+    let mut launch_error: Option<String> = None;
+    let mut played_successfully = false;
+    let mut stopped = false;
     let video_id =
         youtube::video_id_from_arg(&video.id).or_else(|| youtube::video_id_from_arg(&video.url));
     if let Some(video_id) = video_id {
@@ -100,51 +173,117 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
             )
             .await;
             player::mark_tui_suspended();
-            let Ok(stream) = resolved else {
+            let Some(resolved) = resolved else {
+                player::mark_playback_stopped();
+                stopped = true;
                 break;
             };
-            let Ok((status, log)) = attempt_watch_direct(app, video, &stream, resume).await else {
-                break;
+            let stream = match resolved {
+                Ok(stream) => stream,
+                Err(err) => {
+                    direct_error = Some(err.to_string());
+                    break;
+                }
             };
-            direct_used = true;
-            let success = status.success();
-            last_failure = Some((success, log.clone()));
-            if success || attempt == 1 || !player::should_retry_playback(&log) {
+            match attempt_watch_direct(app, video, &stream, resume).await {
+                Ok((success, log)) => {
+                    last_failure = Some((success, log.clone()));
+                    if success {
+                        played_successfully = true;
+                        break;
+                    }
+                    if player::is_playback_stopped() {
+                        stopped = true;
+                        break;
+                    }
+                    if attempt == 1 || !player::should_retry_playback(&log) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    direct_error = Some(err.to_string());
+                    break;
+                }
+            }
+            if player::is_playback_stopped() {
+                stopped = true;
                 break;
+            }
+            if app.config.youtube.watch_progress && !video.id.is_empty() {
+                resume = crate::progress::resume_position(&video.id);
             }
         }
     }
 
-    if !direct_used {
-        let primary = app.config.youtube.ytdlp_client.clone();
-        let mut attempts = vec![primary.clone(), primary.clone()];
-        if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
-            attempts.push(player::YTDLP_CLIENTS_FALLBACK.to_string());
+    if !played_successfully && !stopped && !player::is_playback_stopped() {
+        let primary = app.config.youtube.ytdlp_client.trim().to_string();
+        let mut attempts: Vec<String> = vec![String::new()];
+        for clients in [
+            primary.as_str(),
+            player::YTDLP_CLIENTS,
+            player::YTDLP_CLIENTS_FALLBACK,
+        ] {
+            let clients = clients.trim();
+            if !clients.is_empty() && !attempts.iter().any(|a| a.eq_ignore_ascii_case(clients)) {
+                attempts.push(clients.to_string());
+            }
         }
         for (index, clients) in attempts.iter().enumerate() {
-            let Ok((status, log)) = attempt_watch(app, video, quality, clients, resume).await
-            else {
-                break;
-            };
-            let success = status.success();
-            last_failure = Some((success, log.clone()));
-            let last_attempt = index + 1 == attempts.len();
-            if success || last_attempt || !player::should_retry_playback(&log) {
-                break;
+            match attempt_watch(app, video, quality, clients, resume).await {
+                Ok((status, log)) => {
+                    let success = status.success();
+                    last_failure = Some((success, log.clone()));
+                    if success {
+                        played_successfully = true;
+                        break;
+                    }
+                    if player::is_playback_stopped() {
+                        stopped = true;
+                        break;
+                    }
+                    let last_attempt = index + 1 == attempts.len();
+                    if last_attempt {
+                        break;
+                    }
+                    if player::failure_is_permanent(&log) && !player::is_bot_check_log(&log) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    launch_error = Some(err.to_string());
+                    break;
+                }
+            }
+            if app.config.youtube.watch_progress && !video.id.is_empty() {
+                resume = crate::progress::resume_position(&video.id);
             }
         }
     }
 
-    if let Some((false, log)) = &last_failure {
-        if let Some(summary) = player::playback_error_summary(log) {
-            app.set_error(format!("Playback failed: {summary}"));
+    if !played_successfully && !stopped && !player::is_playback_stopped() {
+        let fallback_summary = match &last_failure {
+            Some((false, log)) => {
+                player::playback_error_summary(log).or_else(|| Some("Playback failed.".to_string()))
+            }
+            _ => None,
+        }
+        .or_else(|| launch_error.clone());
+        match (fallback_summary, direct_error) {
+            (Some(fallback), Some(direct)) => {
+                app.set_error(format!("Playback failed: {fallback} (direct: {direct})"))
+            }
+            (Some(fallback), None) => app.set_error(format!("Playback failed: {fallback}")),
+            (None, Some(direct)) => app.set_error(format!("Playback failed: {direct}")),
+            (None, None) => app.set_error("Playback failed."),
         }
     }
 
-    if app.config.youtube.update_recent {
-        youtube::add_to_recent(video, app.config.youtube.no_of_recent).ok();
+    if played_successfully && !stopped && !player::is_playback_stopped() {
+        if app.config.youtube.update_recent {
+            youtube::add_to_recent(video, app.config.youtube.no_of_recent).ok();
+        }
+        app.watched_ids.insert(video.id.clone());
     }
-    app.watched_ids.insert(video.id.clone());
 }
 
 pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, detached: bool) {
@@ -162,10 +301,10 @@ pub(super) async fn watch_live_stream(app: &mut App, stream: &TwitchStream, deta
             if app.config.youtube.watch_progress {
                 let key = format!("twitchvod_{id}");
                 if let Some(start) = crate::progress::resume_position(&key) {
-                    args.push(format!("--start={}", start as u64));
+                    player::push_mpv_option(&mut args, format!("--start={}", start as u64));
                 }
                 let socket = crate::progress::socket_path();
-                args.extend(crate::progress::mpv_ipc_args(&socket));
+                player::extend_mpv_options(&mut args, crate::progress::mpv_ipc_args(&socket));
                 tokio::spawn(crate::progress::track(socket, key));
             }
             args
@@ -209,25 +348,31 @@ pub(super) async fn watch_kick_stream(app: &mut App, stream: &KickStream, detach
 }
 
 pub(super) async fn watch_kick_vod(app: &mut App, vod: &KickVod) {
-    let quality = player::live_quality(&app.config.kick.quality);
-    let resolved = player::resolve_stream_url(&vod.url, &quality).await;
-
-    let playback_url = match resolved {
-        Ok(url) => url,
+    let quality = player::twitch_quality_to_height(&app.config.kick.quality);
+    let resolved =
+        player::while_buffering(&vod.title, player::resolve_stream_urls(&vod.url, &quality)).await;
+    player::mark_tui_suspended();
+    let Some(resolved) = resolved else {
+        return;
+    };
+    let urls = match resolved {
+        Ok(urls) => urls,
         Err(e) => {
             app.set_error(format!("Could not resolve VOD: {}", e));
             return;
         }
     };
+    let playback_url = &urls[0];
+    let audio_url = urls.get(1).map(|s| s.as_str());
 
-    let mut args = player::mpv_watch_args(&playback_url, &vod.title, &quality, "");
+    let mut args = player::mpv_direct_watch_args(playback_url, audio_url, &vod.title);
     if app.config.youtube.watch_progress && !vod.id.is_empty() {
         let key = format!("kickvod_{}", vod.id);
         if let Some(start) = crate::progress::resume_position(&key) {
-            args.push(format!("--start={}", start as u64));
+            player::push_mpv_option(&mut args, format!("--start={}", start as u64));
         }
         let socket = crate::progress::socket_path();
-        args.extend(crate::progress::mpv_ipc_args(&socket));
+        player::extend_mpv_options(&mut args, crate::progress::mpv_ipc_args(&socket));
         tokio::spawn(crate::progress::track(socket, key));
     }
     let animated = app.config.youtube.playback_animation;
@@ -296,6 +441,36 @@ pub(super) async fn handle_quality_select(
     }
 }
 
+pub(super) async fn watch_videos_sequence(app: &mut App, videos: &[Video], quality: &str) -> usize {
+    player::reset_playback_stopped();
+    let mut consumed = 0;
+    for (idx, video) in videos.iter().enumerate() {
+        watch_video(app, video, quality).await;
+        if player::take_playback_stopped() {
+            return idx;
+        }
+        consumed = idx + 1;
+    }
+    consumed
+}
+
+async fn run_ytdlp_download(
+    url: &str,
+    download_dir: &std::path::Path,
+    clients: &str,
+    sponsorblock: &str,
+    audio_only: bool,
+) -> Result<()> {
+    let mut args = if audio_only {
+        player::ytdlp_download_audio_args(url, download_dir, clients)
+    } else {
+        player::ytdlp_download_args(url, download_dir, clients)
+    };
+    args.extend(player::ytdlp_sponsorblock_args(sponsorblock, url));
+    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    player::run_background(&args_str).await
+}
+
 pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &str) {
     let quality = &app.config.youtube.video_quality.clone();
     let download_dir = app.config.youtube.download_directory.clone();
@@ -315,24 +490,58 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
         }
         "Play All" => {
             let playlist_url = video.playlist_url.as_deref().unwrap_or(&video.url);
-            let mut args = player::mpv_watch_args(playlist_url, &video.title, quality, &clients);
-            args.extend(player::mpv_sponsorblock_args(&sponsorblock, playlist_url));
             let animated = app.config.youtube.playback_animation;
-            let _ = player::launch_player(args, &video.title.clone(), animated).await;
+            if animated {
+                let playlist_url = playlist_url.to_string();
+                let title = video.title.clone();
+                let fetched =
+                    player::while_buffering(&title, youtube::fetch_playlist(&playlist_url, 100))
+                        .await;
+                player::mark_tui_suspended();
+                match fetched {
+                    Some(Ok(videos)) if !videos.is_empty() => {
+                        watch_videos_sequence(app, &videos, quality).await;
+                    }
+                    Some(Ok(_)) => app.set_info("Playlist is empty."),
+                    Some(Err(err)) => app.set_error(format!("Playlist failed: {err}")),
+                    None => {}
+                }
+            } else {
+                let mut args =
+                    player::mpv_watch_args(playlist_url, &video.title, quality, &clients);
+                player::extend_mpv_options(
+                    &mut args,
+                    player::mpv_sponsorblock_args(&sponsorblock, playlist_url),
+                );
+                let _ = player::launch_player(args, &video.title.clone(), animated).await;
+            }
         }
         "Download" => {
             let url = video.url.clone();
+            let video_clone = video.clone();
             let dl_dir = download_dir.clone();
             let tx = app.tx.clone();
             let title = video.title.clone();
             let sb = sponsorblock.clone();
             let clients = clients.clone();
+            let quality = quality.to_string();
             tokio::spawn(async move {
-                let mut args = player::ytdlp_download_args(&url, &dl_dir, &clients);
-                args.extend(player::ytdlp_sponsorblock_args(&sb, &url));
-                let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 let _ = tx.send(AppEvent::DownloadStarted(format!("Downloading: {}", title)));
-                match player::run_background(&args_str).await {
+                let direct_error = if sb.trim().is_empty() {
+                    match crate::download::download(&video_clone, &quality, &dl_dir, false).await {
+                        Ok(_) => {
+                            let _ = tx.send(AppEvent::StatusMessage(format!(
+                                "Download complete: {}",
+                                title
+                            )));
+                            return;
+                        }
+                        Err(err) => Some(err.to_string()),
+                    }
+                } else {
+                    None
+                };
+                match run_ytdlp_download(&url, &dl_dir, &clients, &sb, false).await {
                     Ok(_) => {
                         let _ = tx.send(AppEvent::StatusMessage(format!(
                             "Download complete: {}",
@@ -340,9 +549,13 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
                         )));
                     }
                     Err(e) => {
+                        let detail = match direct_error {
+                            Some(direct) => format!("{e} (direct: {direct})"),
+                            None => e.to_string(),
+                        };
                         let _ = tx.send(AppEvent::Error(format!(
                             "Download failed: {} — {}",
-                            title, e
+                            title, detail
                         )));
                     }
                 }
@@ -350,20 +563,33 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
         }
         "Download (Audio Only)" => {
             let url = video.url.clone();
+            let video_clone = video.clone();
             let dl_dir = download_dir.clone();
             let tx = app.tx.clone();
             let title = video.title.clone();
             let sb = sponsorblock.clone();
             let clients = clients.clone();
+            let quality = quality.to_string();
             tokio::spawn(async move {
-                let mut args = player::ytdlp_download_audio_args(&url, &dl_dir, &clients);
-                args.extend(player::ytdlp_sponsorblock_args(&sb, &url));
-                let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 let _ = tx.send(AppEvent::DownloadStarted(format!(
                     "Downloading audio: {}",
                     title
                 )));
-                match player::run_background(&args_str).await {
+                let direct_error = if sb.trim().is_empty() {
+                    match crate::download::download(&video_clone, &quality, &dl_dir, true).await {
+                        Ok(_) => {
+                            let _ = tx.send(AppEvent::StatusMessage(format!(
+                                "Audio download complete: {}",
+                                title
+                            )));
+                            return;
+                        }
+                        Err(err) => Some(err.to_string()),
+                    }
+                } else {
+                    None
+                };
+                match run_ytdlp_download(&url, &dl_dir, &clients, &sb, true).await {
                     Ok(_) => {
                         let _ = tx.send(AppEvent::StatusMessage(format!(
                             "Audio download complete: {}",
@@ -371,9 +597,13 @@ pub(super) async fn video_action_execute(app: &mut App, video: &Video, action: &
                         )));
                     }
                     Err(e) => {
+                        let detail = match direct_error {
+                            Some(direct) => format!("{e} (direct: {direct})"),
+                            None => e.to_string(),
+                        };
                         let _ = tx.send(AppEvent::Error(format!(
                             "Audio download failed: {} — {}",
-                            title, e
+                            title, detail
                         )));
                     }
                 }
@@ -718,10 +948,13 @@ pub(super) async fn handle_twitch_vod_actions(
                     if app.config.youtube.watch_progress && !va.vod.id.is_empty() {
                         let key = format!("twitchvod_{}", va.vod.id);
                         if let Some(start) = crate::progress::resume_position(&key) {
-                            args.push(format!("--start={}", start as u64));
+                            player::push_mpv_option(&mut args, format!("--start={}", start as u64));
                         }
                         let socket = crate::progress::socket_path();
-                        args.extend(crate::progress::mpv_ipc_args(&socket));
+                        player::extend_mpv_options(
+                            &mut args,
+                            crate::progress::mpv_ipc_args(&socket),
+                        );
                         tokio::spawn(crate::progress::track(socket, key));
                     }
                     let animated = app.config.youtube.playback_animation;
@@ -756,10 +989,7 @@ pub(super) async fn handle_twitch_vod_actions(
                 }
                 "Open in Browser" => {
                     let url = va.vod.url.clone();
-                    tokio::process::Command::new("xdg-open")
-                        .arg(&url)
-                        .spawn()
-                        .ok();
+                    open_url_in_browser(&url);
                 }
                 "Back" => {
                     app.pop_screen();
