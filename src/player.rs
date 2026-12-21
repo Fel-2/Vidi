@@ -661,12 +661,20 @@ async fn watch_startup_log(path: PathBuf, done: Arc<AtomicBool>) -> bool {
 }
 
 pub fn playback_error_summary(log: &str) -> Option<String> {
+    let mut fallback = None;
     for line in log.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        if trimmed.contains("][d][") || trimmed.contains("][v][") || trimmed.contains("][t][") {
+            continue;
+        }
         let lower = trimmed.to_lowercase();
+        if lower.contains("exiting... (errors when loading file)") {
+            fallback.get_or_insert_with(|| crate::app::truncate(trimmed, 160));
+            continue;
+        }
         if lower.contains("error")
             || trimmed.contains("Failed to open")
             || trimmed.contains("No video or audio streams selected")
@@ -674,7 +682,7 @@ pub fn playback_error_summary(log: &str) -> Option<String> {
             return Some(crate::app::truncate(trimmed, 160));
         }
     }
-    None
+    fallback
 }
 
 pub fn spawn_detached(args: &[&str]) -> Result<()> {
@@ -1446,6 +1454,24 @@ mod tests {
         );
         assert_eq!(playback_error_summary("all quiet\n"), None);
         assert_eq!(playback_error_summary(""), None);
+    }
+
+    #[test]
+    fn error_summary_ignores_generic_mpv_exit_line() {
+        let log = "[   5.737][e][ytdl_hook] ERROR: [youtube] 3-hZ2pv-61I: \
+                   Sign in to confirm you\u{2019}re not a bot.\n\
+                   [   7.976][i][cplayer] Exiting... (Errors when loading file)\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(summary.contains("Sign in to confirm you"), "{summary}");
+        assert!(!summary.contains("Exiting..."), "{summary}");
+
+        let only_exit = "[   7.976][i][cplayer] Exiting... (Errors when loading file)\n";
+        assert_eq!(playback_error_summary(only_exit).unwrap(), only_exit.trim());
+
+        let log = "[   0.302][d][vo/gpu-next/libplacebo]         EGL_KHR_create_context_no_error\n\
+                   [   1.000][e][stream] Failed to open http://127.0.0.1:1234/video\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(summary.contains("Failed to open"), "{summary}");
     }
 
     fn strip_ansi(s: &str) -> String {
