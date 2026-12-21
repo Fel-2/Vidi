@@ -24,6 +24,7 @@ async fn attempt_watch(
     clients: &str,
     resume: Option<f64>,
 ) -> Result<(std::process::ExitStatus, String)> {
+    crate::stream_proxy::clear_proxy_fatal();
     let log = player::log_path();
     let _ = crate::state_store::ensure_private_file(&log);
     let mut args = player::mpv_watch_args(&video.url, &video.title, quality, clients);
