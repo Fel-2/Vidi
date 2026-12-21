@@ -675,6 +675,10 @@ pub fn playback_error_summary(log: &str) -> Option<String> {
             fallback.get_or_insert_with(|| crate::app::truncate(trimmed, 160));
             continue;
         }
+        if lower.contains("youtube-dl failed: unexpected error occurred") {
+            fallback = Some(crate::app::truncate(trimmed, 160));
+            continue;
+        }
         if lower.contains("error")
             || trimmed.contains("Failed to open")
             || trimmed.contains("No video or audio streams selected")
@@ -751,6 +755,24 @@ const QUIET_FFMPEG: &str = "--msg-level=ffmpeg=error";
 pub const YTDLP_CLIENTS: &str = "visionos,web";
 
 pub const YTDLP_CLIENTS_FALLBACK: &str = "web";
+
+const YOUTUBE_PRIMARY_ATTEMPTS: usize = 6;
+
+const YOUTUBE_FALLBACK_ATTEMPTS: usize = 2;
+
+pub fn playback_attempts(primary: &str, url: &str) -> Vec<String> {
+    let primary = primary.trim();
+    let (primary_tries, fallback_tries) = if is_youtube_url(url) {
+        (YOUTUBE_PRIMARY_ATTEMPTS, YOUTUBE_FALLBACK_ATTEMPTS)
+    } else {
+        (2, 1)
+    };
+    let mut attempts = vec![primary.to_string(); primary_tries];
+    if primary != YTDLP_CLIENTS_FALLBACK {
+        attempts.extend(vec![YTDLP_CLIENTS_FALLBACK.to_string(); fallback_tries]);
+    }
+    attempts
+}
 
 pub const MIN_YTDLP_VERSION: (u32, u32, u32) = (2026, 8, 19);
 
@@ -880,8 +902,6 @@ pub fn prune_stale_mpv_files(dir: &std::path::Path) -> usize {
 }
 
 const PERMANENT_FAILURES: &[&str] = &[
-    "Sign in to confirm you",
-    "not a bot",
     "Video unavailable",
     "This video is not available",
     "Private video",
@@ -900,6 +920,9 @@ const RETRYABLE_FAILURES: &[&str] = &[
     "HTTP error 403",
     "HTTP error 404",
     "HTTP error 5",
+    "Sign in to confirm you",
+    "not a bot",
+    "youtube-dl failed: unexpected error occurred",
 ];
 
 pub fn failure_is_permanent(log: &str) -> bool {
@@ -1102,13 +1125,40 @@ mod tests {
     }
 
     #[test]
-    fn bot_check_is_not_retried() {
+    fn playback_attempts_retry_bot_checked_youtube_more() {
+        let yt = playback_attempts(YTDLP_CLIENTS, "https://youtu.be/abc");
+        assert!(yt.len() > 3);
+        assert_eq!(
+            yt.iter().filter(|a| a.as_str() == YTDLP_CLIENTS).count(),
+            YOUTUBE_PRIMARY_ATTEMPTS
+        );
+        assert_eq!(
+            yt.iter()
+                .filter(|a| a.as_str() == YTDLP_CLIENTS_FALLBACK)
+                .count(),
+            YOUTUBE_FALLBACK_ATTEMPTS
+        );
+
+        let web = playback_attempts(YTDLP_CLIENTS_FALLBACK, "https://youtu.be/abc");
+        assert!(web.iter().all(|a| a == YTDLP_CLIENTS_FALLBACK));
+
+        let other = playback_attempts(YTDLP_CLIENTS, "https://makertube.net/w/abc");
+        assert_eq!(other.len(), 3);
+        assert_eq!(other[0], YTDLP_CLIENTS);
+    }
+
+    #[test]
+    fn transient_bot_check_is_retried() {
         let log = "[ytdl_hook] ERROR: [youtube] x: Sign in to confirm you\u{2019}re \
-                   not a bot. Use --cookies-from-browser\nFailed to open https://rr1\
-                   ---sn-x.googlevideo.com/videoplayback?itag=251\nNo video or audio \
-                   streams selected.";
-        assert!(failure_is_permanent(log));
-        assert!(!should_retry_playback(log));
+                   not a bot. Use --cookies-from-browser\n\
+                   youtube-dl failed: unexpected error occurred\n\
+                   Failed to recognize file format.";
+        assert!(!failure_is_permanent(log));
+        assert!(should_retry_playback(log));
+
+        let generic = "youtube-dl failed: unexpected error occurred";
+        assert!(!failure_is_permanent(generic));
+        assert!(should_retry_playback(generic));
     }
 
     #[test]
@@ -1472,6 +1522,22 @@ mod tests {
                    [   1.000][e][stream] Failed to open http://127.0.0.1:1234/video\n";
         let summary = playback_error_summary(log).unwrap();
         assert!(summary.contains("Failed to open"), "{summary}");
+    }
+
+    #[test]
+    fn error_summary_prefers_ytdl_error_over_generic_failure() {
+        let log = "[   1.129][e][ytdl_hook] ERROR: [youtube] x: Sign in to confirm you\u{2019}re \
+                   not a bot.\n\
+                   [   1.130][e][ytdl_hook] youtube-dl failed: unexpected error occurred\n\
+                   [   1.131][e][cplayer] Failed to recognize file format.\n\
+                   [   1.132][i][cplayer] Exiting... (Errors when loading file)\n";
+        let summary = playback_error_summary(log).unwrap();
+        assert!(summary.contains("Sign in to confirm you"), "{summary}");
+        assert!(!summary.contains("unexpected error"), "{summary}");
+        assert!(!summary.contains("Exiting..."), "{summary}");
+
+        let generic = "[   1.130][e][ytdl_hook] youtube-dl failed: unexpected error occurred\n";
+        assert_eq!(playback_error_summary(generic).unwrap(), generic.trim());
     }
 
     fn strip_ansi(s: &str) -> String {

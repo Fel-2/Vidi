@@ -58,10 +58,7 @@ async fn watch_video(app: &mut App, video: &Video, quality: &str) {
     };
 
     let primary = app.config.youtube.ytdlp_client.clone();
-    let mut attempts = vec![primary.clone(), primary.clone()];
-    if primary.trim() != player::YTDLP_CLIENTS_FALLBACK {
-        attempts.push(player::YTDLP_CLIENTS_FALLBACK.to_string());
-    }
+    let attempts = player::playback_attempts(&primary, &video.url);
     let mut last_failure: Option<(bool, String)> = None;
     for (index, clients) in attempts.iter().enumerate() {
         let Ok((status, log)) = attempt_watch(app, video, quality, clients, resume).await else {
