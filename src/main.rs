@@ -10,7 +10,6 @@ mod peertube;
 mod player;
 mod preview;
 mod progress;
-mod stream_proxy;
 mod subs_import;
 mod twitch;
 mod ui;
